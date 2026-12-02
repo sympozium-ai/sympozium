@@ -166,12 +166,13 @@ nats:
   externalUrl: ""
   auth:
     # -- Require credentials for the bundled NATS server. The bridge account is
-    # restricted to mediated IPC subjects; all other Sympozium components use
-    # the control-plane account. External NATS operators must provide an
-    # equivalent subject policy themselves.
+    # restricted to mediated IPC subjects, the channel account is restricted to
+    # channel inbound/outbound/health subjects, and all other Sympozium
+    # components use the control-plane account. External NATS operators must
+    # provide an equivalent subject policy themselves.
     enabled: true
-    # -- Existing Secret containing `control-password` and `bridge-password`.
-    # Leave empty for Helm to create and retain a random secret.
+    # -- Existing Secret containing `control-password`, `bridge-password`, and
+    # `channel-password`. Leave empty for Helm to create and retain a random secret.
     existingSecret: ""
   persistence:
     enabled: false
@@ -335,6 +336,10 @@ networkPolicies:
   # non-standard port (e.g. k3s with https-listen-port: 6444).
   # Example: [6444]
   extraEgressPorts: []
+  # -- Optional namespaceSelector for workload pods allowed to reach bundled NATS (port 4222).
+  # When empty, defaults to controller.watchNamespace if set, otherwise allows
+  # Sympozium-labelled agent/channel/web-proxy pods from any namespace.
+  natsAllowedNamespaceSelector: {}
 
 # -- Default SympoziumPolicies to install (permissive, restrictive, network-isolated)
 defaultPolicies:

@@ -54,7 +54,10 @@ func main() {
 
 	log := zap.New(zap.UseDevMode(false)).WithName("channel-discord")
 
-	bus, err := eventbus.NewNATSEventBus(eventBusURL)
+	// Channels deliberately use core NATS so their credential can be scoped to
+	// channel subjects without JetStream management permissions; publishes are
+	// still captured by the sympozium JetStream stream.
+	bus, err := eventbus.NewCoreNATSEventBus(eventBusURL)
 	if err != nil {
 		log.Error(err, "failed to connect to event bus")
 		os.Exit(1)
@@ -92,7 +95,7 @@ func main() {
 	defer dg.Close()
 
 	dc.healthy = true
-	log.Info("Discord channel connected", "instance", instanceName, "user", dg.State.User.Username)
+	log.Info("Discord channel connected", "instance", instanceName, "user", botUsername(dg))
 	_ = dc.PublishHealth(context.Background(), channel.HealthStatus{Connected: true})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -129,12 +132,39 @@ func main() {
 	}
 }
 
+// botUsername returns the connected bot's username without panicking when
+// discordgo's asynchronous READY event has not yet populated s.State.User.
+func botUsername(s *discordgo.Session) string {
+	if s == nil {
+		return "unknown"
+	}
+	if s.State != nil && s.State.User != nil && s.State.User.Username != "" {
+		return s.State.User.Username
+	}
+	if u, err := s.User("@me"); err == nil && u != nil && u.Username != "" {
+		return u.Username
+	}
+	return "unknown"
+}
+
+// botUserID returns the connected bot's user ID, or "" if State.User is not
+// populated yet.
+func botUserID(s *discordgo.Session) string {
+	if s != nil && s.State != nil && s.State.User != nil {
+		return s.State.User.ID
+	}
+	return ""
+}
+
 // messageCreate is the discordgo handler for MESSAGE_CREATE events.
 func (dc *DiscordChannel) messageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
 	// Ignore messages from the bot itself, and from any other bot or webhook.
 	// Without the bot/webhook filter, two bots sharing a channel ping-pong
 	// replies forever, burning LLM spend.
-	if m.Author == nil || m.Author.ID == s.State.User.ID || m.Author.Bot || m.WebhookID != "" {
+	if m == nil || m.Author == nil || m.Author.Bot || m.WebhookID != "" {
+		return
+	}
+	if selfID := botUserID(s); selfID != "" && m.Author.ID == selfID {
 		return
 	}
 

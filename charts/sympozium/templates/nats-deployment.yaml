@@ -50,6 +50,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "sympozium.natsAuthSecret" . }}
                   key: bridge-password
+            - name: NATS_CHANNEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sympozium.natsAuthSecret" . }}
+                  key: channel-password
           {{- end }}
           ports:
             - containerPort: 4222
@@ -106,6 +111,8 @@ spec:
                       path: control-password
                     - key: bridge-password
                       path: bridge-password
+                    - key: channel-password
+                      path: channel-password
         {{- end }}
       {{- with .Values.nats.nodeSelector }}
       nodeSelector:
