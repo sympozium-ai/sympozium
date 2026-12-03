@@ -811,7 +811,7 @@ func callAnthropic(ctx context.Context, apiKey, baseURL, model, systemPrompt, ta
 // callOpenAI dispatches an agent run to the OpenAI-compatible provider path
 // (OpenAI, LM Studio, Ollama, vLLM, Azure OpenAI, …).
 func callOpenAI(ctx context.Context, provider, apiKey, baseURL, model, systemPrompt, task string, tools []ToolDef, headers map[string]string) (string, int, int, int, error) {
-	p, err := newOpenAIProvider(provider, apiKey, baseURL, model, systemPrompt, task, tools, headers)
+	p, err := newOpenAICompatProvider(provider, apiKey, baseURL, model, systemPrompt, task, tools, headers)
 	if err != nil {
 		return "", 0, 0, 0, err
 	}
