@@ -109,6 +109,13 @@ func TestChannelNATSCredentialsAreAgentOwnedAndInjected(t *testing.T) {
 }
 
 func TestChannelNATSCredentialsOmittedWhenDisabled(t *testing.T) {
+	// Even when the controller has control-plane and bridge credentials
+	// (e.g. an existingSecret that omits channel-password), channel pods must
+	// not receive control-plane or bridge credentials.
+	t.Setenv("NATS_USERNAME", "sympozium-control")
+	t.Setenv("NATS_PASSWORD", "test-control-password")
+	t.Setenv("NATS_BRIDGE_USERNAME", "sympozium-bridge")
+	t.Setenv("NATS_BRIDGE_PASSWORD", "test-bridge-password")
 	t.Setenv("NATS_CHANNEL_USERNAME", "")
 	t.Setenv("NATS_CHANNEL_PASSWORD", "")
 
@@ -149,12 +156,13 @@ func TestChannelNATSCredentialsOmittedWhenDisabled(t *testing.T) {
 	c := channelContainer(&deploy.Spec.Template.Spec)
 	for _, name := range []string{"NATS_USERNAME", "NATS_PASSWORD"} {
 		if _, ok := envByName(c.Env, name); ok {
-			t.Errorf("channel container unexpectedly received %s when auth is disabled", name)
+			t.Errorf("channel container unexpectedly received %s when channel auth is disabled", name)
 		}
 	}
 }
 
-func TestSyncChannelDeploymentNATSEnv_AddsAndRemovesOnExistingDeployment(t *testing.T) {
+func TestSyncChannelDeployment_UpdatesOldImageAndNATSEnv(t *testing.T) {
+	t.Setenv("SYMPOZIUM_IMAGE_REGISTRY", "")
 	agent := &sympoziumv1alpha1.Agent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "existing-agent",
@@ -180,6 +188,10 @@ func TestSyncChannelDeploymentNATSEnv_AddsAndRemovesOnExistingDeployment(t *test
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
 						{
+							Name:  "sidecar",
+							Image: "example.invalid/sidecar:1.0.0",
+						},
+						{
 							Name:  "channel",
 							Image: "ghcr.io/sympozium-ai/sympozium/channel-discord:0.10.46",
 							Env: []corev1.EnvVar{
@@ -194,12 +206,15 @@ func TestSyncChannelDeploymentNATSEnv_AddsAndRemovesOnExistingDeployment(t *test
 	}
 
 	r, cl := newInstanceTestReconciler(t, agent, botSecret, preUpgradeDeploy)
+	r.ImageTag = "0.10.62"
 
-	// 1. Auth enabled: existing Deployment gets NATS_USERNAME/NATS_PASSWORD without clobbering existing env.
+	// 1. Upgrade with auth enabled: existing Deployment on an old tag gets both the
+	// matching release image and NATS_USERNAME/NATS_PASSWORD in the same step,
+	// without clobbering existing env or sidecar containers.
 	t.Setenv("NATS_CHANNEL_USERNAME", "sympozium-channel")
 	t.Setenv("NATS_CHANNEL_PASSWORD", "pw-1")
 	if err := r.reconcileChannels(context.Background(), agent); err != nil {
-		t.Fatalf("reconcileChannels (enable auth): %v", err)
+		t.Fatalf("reconcileChannels (enable auth + upgrade image): %v", err)
 	}
 
 	var got appsv1.Deployment
@@ -207,6 +222,13 @@ func TestSyncChannelDeploymentNATSEnv_AddsAndRemovesOnExistingDeployment(t *test
 		t.Fatalf("get deployment: %v", err)
 	}
 	c := channelContainer(&got.Spec.Template.Spec)
+	wantImage := "ghcr.io/sympozium-ai/sympozium/channel-discord:0.10.62"
+	if c.Image != wantImage {
+		t.Fatalf("channel container image = %q, want %q", c.Image, wantImage)
+	}
+	if got.Spec.Template.Spec.Containers[0].Image != "example.invalid/sidecar:1.0.0" {
+		t.Errorf("sidecar container image clobbered: %q", got.Spec.Template.Spec.Containers[0].Image)
+	}
 	if _, ok := envByName(c.Env, "NATS_USERNAME"); !ok {
 		t.Fatal("existing channel Deployment did not receive NATS_USERNAME")
 	}
@@ -229,7 +251,21 @@ func TestSyncChannelDeploymentNATSEnv_AddsAndRemovesOnExistingDeployment(t *test
 		t.Errorf("steady-state reconcile wrote Deployment (rv %s -> %s)", rv, got.ResourceVersion)
 	}
 
-	// 3. Auth disabled: NATS_USERNAME/NATS_PASSWORD are removed cleanly while other env vars survive.
+	// 3. Subsequent controller tag/registry bump updates the image even when NATS env is unchanged.
+	t.Setenv("SYMPOZIUM_IMAGE_REGISTRY", "registry.example/sympozium")
+	r.ImageTag = "v0.10.63"
+	if err := r.reconcileChannels(context.Background(), agent); err != nil {
+		t.Fatalf("reconcileChannels (image bump only): %v", err)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: preUpgradeDeploy.Name, Namespace: "team-a"}, &got); err != nil {
+		t.Fatalf("get deployment after image bump: %v", err)
+	}
+	c = channelContainer(&got.Spec.Template.Spec)
+	if want := "registry.example/sympozium/channel-discord:v0.10.63"; c.Image != want {
+		t.Errorf("channel image after bump = %q, want %q", c.Image, want)
+	}
+
+	// 4. Auth disabled: NATS_USERNAME/NATS_PASSWORD are removed cleanly while image and other env vars survive.
 	t.Setenv("NATS_CHANNEL_USERNAME", "")
 	t.Setenv("NATS_CHANNEL_PASSWORD", "")
 	if err := r.reconcileChannels(context.Background(), agent); err != nil {
@@ -246,6 +282,78 @@ func TestSyncChannelDeploymentNATSEnv_AddsAndRemovesOnExistingDeployment(t *test
 	}
 	if _, ok := envByName(c.Env, "INSTANCE_NAME"); !ok {
 		t.Error("INSTANCE_NAME was clobbered when removing NATS env vars")
+	}
+}
+
+func TestSyncChannelDeployment_UpdatesOldImageWithoutChannelAuth(t *testing.T) {
+	// Simulates upgrading a cluster that uses nats.auth.existingSecret without
+	// channel-password: the controller has control/bridge credentials only, so
+	// channel auth stays disabled while the pre-upgrade channel Deployment still
+	// rolls from the old tag to the controller's release tag.
+	t.Setenv("SYMPOZIUM_IMAGE_REGISTRY", "")
+	t.Setenv("NATS_USERNAME", "sympozium-control")
+	t.Setenv("NATS_PASSWORD", "test-control-password")
+	t.Setenv("NATS_BRIDGE_USERNAME", "sympozium-bridge")
+	t.Setenv("NATS_BRIDGE_PASSWORD", "test-bridge-password")
+	t.Setenv("NATS_CHANNEL_USERNAME", "")
+	t.Setenv("NATS_CHANNEL_PASSWORD", "")
+
+	agent := &sympoziumv1alpha1.Agent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "legacy-existing-secret-agent",
+			Namespace: "default",
+			UID:       types.UID("agent-uid-4"),
+		},
+		Spec: sympoziumv1alpha1.AgentSpec{
+			Channels: []sympoziumv1alpha1.ChannelSpec{
+				{
+					Type:      "discord",
+					ConfigRef: sympoziumv1alpha1.SecretRef{Secret: "discord-bot-secret"},
+				},
+			},
+		},
+	}
+	botSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "discord-bot-secret", Namespace: "default"},
+	}
+	oldDeploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-existing-secret-agent-channel-discord", Namespace: "default"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name:  "channel",
+							Image: "ghcr.io/sympozium-ai/sympozium/channel-discord:0.10.46",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	r, cl := newInstanceTestReconciler(t, agent, botSecret, oldDeploy)
+	r.ImageTag = "0.10.62"
+	if err := r.reconcileChannels(context.Background(), agent); err != nil {
+		t.Fatalf("reconcileChannels: %v", err)
+	}
+
+	var got appsv1.Deployment
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: oldDeploy.Name, Namespace: "default"}, &got); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	c := channelContainer(&got.Spec.Template.Spec)
+	if want := "ghcr.io/sympozium-ai/sympozium/channel-discord:0.10.62"; c.Image != want {
+		t.Fatalf("channel image = %q, want %q", c.Image, want)
+	}
+	for _, name := range []string{"NATS_USERNAME", "NATS_PASSWORD"} {
+		if _, ok := envByName(c.Env, name); ok {
+			t.Errorf("channel container unexpectedly received %s without channel-password", name)
+		}
+	}
+	var secret corev1.Secret
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: channelNATSSecretName(agent), Namespace: "default"}, &secret); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected no channel NATS secret without channel-password, got err=%v", err)
 	}
 }
 

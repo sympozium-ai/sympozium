@@ -1,4 +1,5 @@
 {{- if .Values.nats.enabled }}
+{{- $channelAuth := include "sympozium.natsChannelAuthEnabled" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -50,11 +51,13 @@ spec:
                 secretKeyRef:
                   name: {{ include "sympozium.natsAuthSecret" . }}
                   key: bridge-password
+            {{- if $channelAuth }}
             - name: NATS_CHANNEL_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ include "sympozium.natsAuthSecret" . }}
                   key: channel-password
+            {{- end }}
           {{- end }}
           ports:
             - containerPort: 4222
@@ -111,8 +114,10 @@ spec:
                       path: control-password
                     - key: bridge-password
                       path: bridge-password
+                    {{- if $channelAuth }}
                     - key: channel-password
                       path: channel-password
+                    {{- end }}
         {{- end }}
       {{- with .Values.nats.nodeSelector }}
       nodeSelector:

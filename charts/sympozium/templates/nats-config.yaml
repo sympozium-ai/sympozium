@@ -1,4 +1,5 @@
 {{- if and .Values.nats.enabled .Values.nats.auth.enabled }}
+{{- $channelAuth := include "sympozium.natsChannelAuthEnabled" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -17,11 +18,11 @@ data:
         {user: "sympozium-bridge", password: $NATS_BRIDGE_PASSWORD, permissions: {
           publish: ["sympozium.agent.run.completed", "sympozium.agent.run.failed", "sympozium.agent.status.update", "sympozium.agent.stream.chunk", "sympozium.agent.spawn.request", "sympozium.agent.subagent.request", "sympozium.tool.exec.request", "sympozium.channel.message.send", "sympozium.schedule.upsert", "sympozium.agent.prompt.request.*", "sympozium.agent.prompt.result.*", "sympozium.agent.context.clear.*"],
           subscribe: ["sympozium.agent.followup.*", "sympozium.tool.exec.result.*", "sympozium.agent.delegate.result.*", "sympozium.agent.subagent.result.*"]
-        }},
+        }}{{- if $channelAuth }},
         {user: "sympozium-channel", password: $NATS_CHANNEL_PASSWORD, permissions: {
           publish: ["sympozium.channel.message.received", "sympozium.channel.health.update"],
           subscribe: ["sympozium.channel.message.send"]
-        }}
+        }}{{- end }}
       ]
     }
 {{- end }}

@@ -216,7 +216,7 @@ func (r *AgentReconciler) reconcileChannels(ctx context.Context, instance *sympo
 		} else if err != nil {
 			return err
 		} else {
-			if err := r.syncChannelDeploymentNATSEnv(ctx, instance, &deploy); err != nil {
+			if err := r.syncChannelDeployment(ctx, instance, &deploy, r.channelImage(ch.Type)); err != nil {
 				return err
 			}
 			status := "Connected"
@@ -234,13 +234,7 @@ func (r *AgentReconciler) reconcileChannels(ctx context.Context, instance *sympo
 	return nil
 }
 
-// buildChannelDeployment creates a Deployment spec for a channel pod.
-func (r *AgentReconciler) buildChannelDeployment(
-	instance *sympoziumv1alpha1.Agent,
-	ch sympoziumv1alpha1.ChannelSpec,
-	name string,
-) *appsv1.Deployment {
-	replicas := int32(1)
+func (r *AgentReconciler) channelImage(channelType string) string {
 	tag := r.ImageTag
 	if tag == "" {
 		tag = "latest"
@@ -249,7 +243,17 @@ func (r *AgentReconciler) buildChannelDeployment(
 	if registry == "" {
 		registry = "ghcr.io/sympozium-ai/sympozium"
 	}
-	image := fmt.Sprintf("%s/channel-%s:%s", registry, ch.Type, tag)
+	return fmt.Sprintf("%s/channel-%s:%s", registry, channelType, tag)
+}
+
+// buildChannelDeployment creates a Deployment spec for a channel pod.
+func (r *AgentReconciler) buildChannelDeployment(
+	instance *sympoziumv1alpha1.Agent,
+	ch sympoziumv1alpha1.ChannelSpec,
+	name string,
+) *appsv1.Deployment {
+	replicas := int32(1)
+	image := r.channelImage(ch.Type)
 
 	deploy := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -573,26 +577,34 @@ func (r *AgentReconciler) ensureChannelNATSCredentials(ctx context.Context, inst
 	return nil
 }
 
-// syncChannelDeploymentNATSEnv reconciles NATS_USERNAME and NATS_PASSWORD on
-// an existing channel Deployment so Deployments created before NATS auth was
-// enabled (or before upgrading to a controller that injects channel
-// credentials) pick them up without manual deletion, and drop them when auth
-// is disabled. Issues no Update when already in sync.
-func (r *AgentReconciler) syncChannelDeploymentNATSEnv(
+// syncChannelDeployment reconciles controller-owned settings on an existing
+// channel Deployment so Deployments created by an older controller release
+// pick up the matching channel container image (e.g. rolling off older channel
+// binaries that still request JetStream permissions) and NATS_USERNAME /
+// NATS_PASSWORD credentials without manual deletion, and drop NATS credentials
+// when channel auth is disabled. Issues at most one Update, and none when
+// already in sync.
+func (r *AgentReconciler) syncChannelDeployment(
 	ctx context.Context,
 	instance *sympoziumv1alpha1.Agent,
 	deploy *appsv1.Deployment,
+	image string,
 ) error {
 	container := channelContainer(&deploy.Spec.Template.Spec)
 	if container == nil {
 		return nil
+	}
+	changed := false
+	if image != "" && container.Image != image {
+		r.Log.Info("Updating channel image", "deployment", deploy.Name, "from", container.Image, "to", image)
+		container.Image = image
+		changed = true
 	}
 	var wantUser, wantPass *corev1.EnvVar
 	if desired := channelNATSCredentialEnv(instance); len(desired) == 2 {
 		wantUser = &desired[0]
 		wantPass = &desired[1]
 	}
-	changed := false
 	changed = syncContainerEnvVar(r.Log, deploy.Name, container, "NATS_USERNAME", wantUser) || changed
 	changed = syncContainerEnvVar(r.Log, deploy.Name, container, "NATS_PASSWORD", wantPass) || changed
 	if !changed {
