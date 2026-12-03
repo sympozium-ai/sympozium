@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/sympozium-ai/sympozium/internal/channel"
+	"github.com/sympozium-ai/sympozium/internal/eventbus"
 )
 
 // recordingTransport captures every request discordgo makes and answers with
@@ -68,5 +70,125 @@ func TestSendMessageRejectsEmptyChatID(t *testing.T) {
 	}
 	if len(rt.requests) != 0 {
 		t.Errorf("got %d requests to %s, want none", len(rt.requests), rt.requests[0].URL.Path)
+	}
+}
+
+type staticTransport struct {
+	status int
+	body   string
+	err    error
+	calls  int
+}
+
+func (st *staticTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	st.calls++
+	if st.err != nil {
+		return nil, st.err
+	}
+	return &http.Response{
+		StatusCode: st.status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(st.body)),
+		Request:    req,
+	}, nil
+}
+
+type capturingBus struct {
+	published []*eventbus.Event
+}
+
+func (cb *capturingBus) Publish(_ context.Context, _ string, ev *eventbus.Event) error {
+	cb.published = append(cb.published, ev)
+	return nil
+}
+func (cb *capturingBus) Subscribe(context.Context, string) (<-chan *eventbus.Event, error) {
+	return nil, nil
+}
+func (cb *capturingBus) Close() error { return nil }
+
+func TestBotUsernameHandlesNilStateAndUser(t *testing.T) {
+	if got := botUsername(nil); got != "unknown" {
+		t.Fatalf("botUsername(nil) = %q, want unknown", got)
+	}
+
+	t.Run("populated state user avoids REST call", func(t *testing.T) {
+		dg, _ := discordgo.New("Bot test-token")
+		tr := &staticTransport{status: http.StatusOK, body: `{"id":"1","username":"rest-bot"}`}
+		dg.Client = &http.Client{Transport: tr}
+		dg.State.User = &discordgo.User{ID: "1", Username: "ready-bot"}
+
+		if got := botUsername(dg); got != "ready-bot" {
+			t.Fatalf("botUsername() = %q, want ready-bot", got)
+		}
+		if tr.calls != 0 {
+			t.Errorf("expected 0 REST calls when State.User is populated, got %d", tr.calls)
+		}
+	})
+
+	t.Run("nil state user falls back to @me REST lookup", func(t *testing.T) {
+		dg, _ := discordgo.New("Bot test-token")
+		tr := &staticTransport{status: http.StatusOK, body: `{"id":"1","username":"rest-bot"}`}
+		dg.Client = &http.Client{Transport: tr}
+		dg.State.User = nil
+
+		if got := botUsername(dg); got != "rest-bot" {
+			t.Fatalf("botUsername() = %q, want rest-bot", got)
+		}
+		if tr.calls != 1 {
+			t.Errorf("expected 1 REST call, got %d", tr.calls)
+		}
+	})
+
+	t.Run("nil state and failing REST returns unknown without panicking", func(t *testing.T) {
+		dg, _ := discordgo.New("Bot test-token")
+		dg.State = nil
+		dg.Client = &http.Client{Transport: &staticTransport{err: errors.New("network down")}}
+
+		if got := botUsername(dg); got != "unknown" {
+			t.Fatalf("botUsername() = %q, want unknown", got)
+		}
+	})
+}
+
+func TestMessageCreateHandlesNilStateUser(t *testing.T) {
+	bus := &capturingBus{}
+	dg, _ := discordgo.New("Bot test-token")
+	dg.State.User = nil
+
+	dc := &DiscordChannel{
+		BaseChannel: channel.BaseChannel{
+			ChannelType:  "discord",
+			InstanceName: "agent-1",
+			EventBus:     bus,
+		},
+		session: dg,
+		log:     logr.Discard(),
+	}
+
+	// Nil message, nil State, nil State.User, and bot messages must never panic.
+	dc.messageCreate(dg, nil)
+	dc.messageCreate(&discordgo.Session{}, &discordgo.MessageCreate{
+		Message: &discordgo.Message{
+			ID:        "m1",
+			ChannelID: "c1",
+			Content:   "from bot",
+			Author:    &discordgo.User{ID: "b1", Username: "bot", Bot: true},
+		},
+	})
+	if len(bus.published) != 0 {
+		t.Fatalf("bot message should have been ignored, got %d published", len(bus.published))
+	}
+
+	// Human message while State.User is still nil must be published without panicking.
+	dc.messageCreate(dg, &discordgo.MessageCreate{
+		Message: &discordgo.Message{
+			ID:        "m2",
+			ChannelID: "c1",
+			Content:   "hello",
+			Author:    &discordgo.User{ID: "u1", Username: "alice"},
+		},
+	})
+	if len(bus.published) != 1 {
+		t.Fatalf("expected 1 published inbound message, got %d", len(bus.published))
 	}
 }

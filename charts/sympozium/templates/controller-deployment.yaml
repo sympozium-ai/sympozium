@@ -107,6 +107,15 @@ spec:
                 secretKeyRef:
                   name: {{ include "sympozium.natsAuthSecret" . }}
                   key: bridge-password
+            {{- if include "sympozium.natsChannelAuthEnabled" . }}
+            - name: NATS_CHANNEL_USERNAME
+              value: sympozium-channel
+            - name: NATS_CHANNEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sympozium.natsAuthSecret" . }}
+                  key: channel-password
+            {{- end }}
             {{- end }}
             - name: POD_NAME
               valueFrom:
