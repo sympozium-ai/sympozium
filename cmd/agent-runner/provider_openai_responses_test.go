@@ -18,13 +18,14 @@ import (
 
 func TestResolveOpenAIAPIMode(t *testing.T) {
 	cases := []struct {
-		name      string
-		envMode   string
-		provider  string
-		baseURL   string
-		model     string
-		wantResp  bool
-		wantClean string
+		name       string
+		envMode    string
+		envBaseURL string
+		provider   string
+		baseURL    string
+		model      string
+		wantResp   bool
+		wantClean  string
 	}{
 		{
 			name:      "openai gpt-5.6-terra defaults to responses",
@@ -42,12 +43,53 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 			wantClean: "",
 		},
 		{
-			name:      "openai gpt-5-mini via gateway defaults to responses",
+			name:      "openai gpt-5-mini via custom gateway stays chat unless opted in",
 			provider:  "openai",
 			baseURL:   "http://sympozium-harness-gateway.sympozium-system.svc:8080/runs/ns/run/v1",
 			model:     "gpt-5-mini",
-			wantResp:  true,
+			wantResp:  false,
 			wantClean: "http://sympozium-harness-gateway.sympozium-system.svc:8080/runs/ns/run/v1",
+		},
+		{
+			name:      "openai gpt-5.6-terra via custom chat proxy stays chat by default",
+			provider:  "openai",
+			baseURL:   "https://gateway.internal/v1",
+			model:     "gpt-5.6-terra",
+			wantResp:  false,
+			wantClean: "https://gateway.internal/v1",
+		},
+		{
+			name:       "openai gpt-5.6-terra with custom OPENAI_BASE_URL stays chat by default",
+			envBaseURL: "https://gateway.internal/v1",
+			provider:   "openai",
+			model:      "gpt-5.6-terra",
+			wantResp:   false,
+			wantClean:  "",
+		},
+		{
+			name:       "openai gpt-5.6-terra with official OPENAI_BASE_URL defaults to responses",
+			envBaseURL: "https://api.openai.com/v1",
+			provider:   "openai",
+			model:      "gpt-5.6-terra",
+			wantResp:   true,
+			wantClean:  "",
+		},
+		{
+			name:      "openai gpt-5-mini via custom gateway with OPENAI_API_MODE=responses uses responses",
+			envMode:   "responses",
+			provider:  "openai",
+			baseURL:   "https://gateway.internal/v1",
+			model:     "gpt-5-mini",
+			wantResp:  true,
+			wantClean: "https://gateway.internal/v1",
+		},
+		{
+			name:      "openai gpt-5-mini via custom gateway with /responses suffix uses responses",
+			provider:  "openai",
+			baseURL:   "https://gateway.internal/v1/responses",
+			model:     "gpt-5-mini",
+			wantResp:  true,
+			wantClean: "https://gateway.internal/v1",
 		},
 		{
 			name:      "openai prefixed gpt-5 model defaults to responses",
@@ -144,13 +186,13 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 			wantClean: "https://router.internal/v1",
 		},
 		{
-			name:      "env OPENAI_API_MODE=chat forces chat completions for gpt-5",
+			name:      "env OPENAI_API_MODE=chat forces chat completions for gpt-5 on api.openai.com",
 			envMode:   "chat",
 			provider:  "openai",
-			baseURL:   "https://chat-only-proxy.local/v1",
+			baseURL:   "https://api.openai.com/v1",
 			model:     "gpt-5.6-terra",
 			wantResp:  false,
-			wantClean: "https://chat-only-proxy.local/v1",
+			wantClean: "https://api.openai.com/v1",
 		},
 		{
 			name:      "env OPENAI_API_MODE=chat_completions forces chat completions",
@@ -188,6 +230,7 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("OPENAI_API_MODE", tc.envMode)
+			t.Setenv("OPENAI_BASE_URL", tc.envBaseURL)
 			gotResp, gotClean := resolveOpenAIAPIMode(tc.provider, tc.baseURL, tc.model)
 			if gotResp != tc.wantResp || gotClean != tc.wantClean {
 				t.Errorf("resolveOpenAIAPIMode(%q, %q, %q) = (%v, %q), want (%v, %q)",
@@ -261,10 +304,12 @@ func TestOpenAIResponsesApplySampling(t *testing.T) {
 }
 
 // Regression test for #608: OpenAI gpt-5.x reasoning models with function tools
-// route through /v1/responses, preserve reasoning + function_call output items
-// ahead of function_call_output on follow-up turns, and honour THINKING_MODE
-// and MAX_TOKENS.
+// route through /v1/responses, send store=false and
+// include=["reasoning.encrypted_content"], preserve reasoning (including
+// encrypted_content) + function_call output items ahead of function_call_output
+// across multiple tool turns, and honour THINKING_MODE and MAX_TOKENS.
 func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
+	t.Setenv("OPENAI_API_MODE", "responses")
 	t.Setenv("THINKING_MODE", "high")
 	t.Setenv("MAX_TOKENS", "4096")
 
@@ -273,8 +318,12 @@ func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	file := filepath.Join(dir, "note.txt")
-	if err := os.WriteFile(file, []byte("sympozium-ok"), 0o644); err != nil {
+	file1 := filepath.Join(dir, "note1.txt")
+	file2 := filepath.Join(dir, "note2.txt")
+	if err := os.WriteFile(file1, []byte("sympozium-one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file2, []byte("sympozium-two"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -292,8 +341,9 @@ func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
 		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
-		if call == 1 {
-			args, _ := json.Marshal(map[string]string{"path": file})
+		switch call {
+		case 1:
+			args, _ := json.Marshal(map[string]string{"path": file1})
 			json.NewEncoder(w).Encode(map[string]any{
 				"id":     "resp_1",
 				"object": "response",
@@ -301,9 +351,10 @@ func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
 				"model":  "gpt-5.6-terra-2026-08",
 				"output": []map[string]any{
 					{
-						"id":      "rs_1",
-						"type":    "reasoning",
-						"summary": []map[string]any{{"type": "summary_text", "text": "Read the file first."}},
+						"id":                "rs_1",
+						"type":              "reasoning",
+						"encrypted_content": "gAAAAAB_enc_turn_1",
+						"summary":           []map[string]any{{"type": "summary_text", "text": "Read the first file."}},
 					},
 					{
 						"id":        "fc_1",
@@ -321,9 +372,39 @@ func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
 					"total_tokens":         125,
 				},
 			})
-			return
+		case 2:
+			args, _ := json.Marshal(map[string]string{"path": file2})
+			json.NewEncoder(w).Encode(map[string]any{
+				"id":     "resp_2",
+				"object": "response",
+				"status": "completed",
+				"model":  "gpt-5.6-terra-2026-08",
+				"output": []map[string]any{
+					{
+						"id":                "rs_2",
+						"type":              "reasoning",
+						"encrypted_content": "gAAAAAB_enc_turn_2",
+						"summary":           []map[string]any{{"type": "summary_text", "text": "Now read the second file."}},
+					},
+					{
+						"id":        "fc_2",
+						"type":      "function_call",
+						"call_id":   "call_read_2",
+						"name":      "read_file",
+						"arguments": string(args),
+						"status":    "completed",
+					},
+				},
+				"usage": map[string]any{
+					"input_tokens":         150,
+					"input_tokens_details": map[string]int{"cached_tokens": 80},
+					"output_tokens":        20,
+					"total_tokens":         170,
+				},
+			})
+		default:
+			json.NewEncoder(w).Encode(openAIResponsesText("files say sympozium-one and sympozium-two", "gpt-5.6-terra-2026-08", 200, 12))
 		}
-		json.NewEncoder(w).Encode(openAIResponsesText("file says sympozium-ok", "gpt-5.6-terra-2026-08", 150, 12))
 	}))
 	defer srv.Close()
 
@@ -341,23 +422,33 @@ func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
 
 	text, inTok, outTok, toolCalls, err := callOpenAI(
 		t.Context(), "openai", "sk-test", srv.URL+"/v1", "gpt-5.6-terra",
-		"You are helpful.", "Read "+file, tools, nil,
+		"You are helpful.", "Read "+file1+" and "+file2, tools, nil,
 	)
 	if err != nil {
 		t.Fatalf("callOpenAI failed: %v", err)
 	}
-	if text != "file says sympozium-ok" {
-		t.Errorf("text = %q, want %q", text, "file says sympozium-ok")
+	if text != "files say sympozium-one and sympozium-two" {
+		t.Errorf("text = %q, want %q", text, "files say sympozium-one and sympozium-two")
 	}
-	if inTok != 250 || outTok != 37 || toolCalls != 1 {
-		t.Errorf("stats = (in=%d, out=%d, tools=%d), want (250, 37, 1)", inTok, outTok, toolCalls)
+	if inTok != 450 || outTok != 57 || toolCalls != 2 {
+		t.Errorf("stats = (in=%d, out=%d, tools=%d), want (450, 57, 2)", inTok, outTok, toolCalls)
 	}
-	if len(paths) != 2 {
-		t.Fatalf("requests = %d (%v), want 2", len(paths), paths)
+	if len(paths) != 3 {
+		t.Fatalf("requests = %d (%v), want 3", len(paths), paths)
 	}
 	for i, path := range paths {
 		if path != "/v1/responses" {
 			t.Errorf("request %d path = %q, want /v1/responses", i+1, path)
+		}
+		if storeVal, ok := bodies[i]["store"].(bool); !ok || storeVal {
+			t.Errorf("request %d store = %v (present=%v), want false", i+1, bodies[i]["store"], ok)
+		}
+		if _, hasPrev := bodies[i]["previous_response_id"]; hasPrev {
+			t.Errorf("request %d unexpectedly set previous_response_id", i+1)
+		}
+		inc, _ := bodies[i]["include"].([]any)
+		if len(inc) != 1 || inc[0] != "reasoning.encrypted_content" {
+			t.Errorf("request %d include = %v, want [reasoning.encrypted_content]", i+1, bodies[i]["include"])
 		}
 	}
 
@@ -380,22 +471,25 @@ func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
 		t.Errorf("tool[0] = %v, want function read_file with strict=false", tool0)
 	}
 
-	// Second request must carry [user, reasoning, function_call, function_call_output]
-	// in that exact order so reasoning stays paired with its function_call.
-	secondInput, _ := bodies[1]["input"].([]any)
-	if len(secondInput) != 4 {
-		t.Fatalf("second turn input has %d items (%v), want 4", len(secondInput), secondInput)
+	// Third request must carry the full stateless multi-turn history:
+	// [user, reasoning_1(enc), fc_1, fco_1, reasoning_2(enc), fc_2, fco_2].
+	thirdInput, _ := bodies[2]["input"].([]any)
+	if len(thirdInput) != 7 {
+		t.Fatalf("third turn input has %d items (%v), want 7", len(thirdInput), thirdInput)
 	}
-	item0, _ := secondInput[0].(map[string]any)
-	item1, _ := secondInput[1].(map[string]any)
-	item2, _ := secondInput[2].(map[string]any)
-	item3, _ := secondInput[3].(map[string]any)
+	item0, _ := thirdInput[0].(map[string]any)
+	item1, _ := thirdInput[1].(map[string]any)
+	item2, _ := thirdInput[2].(map[string]any)
+	item3, _ := thirdInput[3].(map[string]any)
+	item4, _ := thirdInput[4].(map[string]any)
+	item5, _ := thirdInput[5].(map[string]any)
+	item6, _ := thirdInput[6].(map[string]any)
 
 	if item0["role"] != "user" {
 		t.Errorf("input[0] = %v, want user message", item0)
 	}
-	if item1["type"] != "reasoning" || item1["id"] != "rs_1" {
-		t.Errorf("input[1] = %v, want reasoning item rs_1", item1)
+	if item1["type"] != "reasoning" || item1["id"] != "rs_1" || item1["encrypted_content"] != "gAAAAAB_enc_turn_1" {
+		t.Errorf("input[1] = %v, want reasoning rs_1 with encrypted_content preserved", item1)
 	}
 	if item2["type"] != "function_call" || item2["call_id"] != "call_read_1" {
 		t.Errorf("input[2] = %v, want function_call call_read_1", item2)
@@ -403,8 +497,58 @@ func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
 	if item3["type"] != "function_call_output" || item3["call_id"] != "call_read_1" {
 		t.Errorf("input[3] = %v, want function_call_output call_read_1", item3)
 	}
-	if outStr, _ := item3["output"].(string); !strings.Contains(outStr, "sympozium-ok") {
-		t.Errorf("function_call_output.output = %q, want file content", outStr)
+	if outStr, _ := item3["output"].(string); !strings.Contains(outStr, "sympozium-one") {
+		t.Errorf("input[3].output = %q, want file1 content", outStr)
+	}
+	if item4["type"] != "reasoning" || item4["id"] != "rs_2" || item4["encrypted_content"] != "gAAAAAB_enc_turn_2" {
+		t.Errorf("input[4] = %v, want reasoning rs_2 with encrypted_content preserved", item4)
+	}
+	if item5["type"] != "function_call" || item5["call_id"] != "call_read_2" {
+		t.Errorf("input[5] = %v, want function_call call_read_2", item5)
+	}
+	if item6["type"] != "function_call_output" || item6["call_id"] != "call_read_2" {
+		t.Errorf("input[6] = %v, want function_call_output call_read_2", item6)
+	}
+	if outStr, _ := item6["output"].(string); !strings.Contains(outStr, "sympozium-two") {
+		t.Errorf("input[6].output = %q, want file2 content", outStr)
+	}
+}
+
+func TestCallOpenAI_OpenAIProviderCustomGatewayDefaultsToChatCompletions(t *testing.T) {
+	t.Setenv("OPENAI_API_MODE", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl_1",
+			"object":  "chat.completion",
+			"created": 1700000000,
+			"model":   "gpt-5.6-terra",
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "gateway-ok"},
+			}},
+			"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+		})
+	}))
+	defer srv.Close()
+
+	text, _, _, _, err := callOpenAI(
+		t.Context(), "openai", "sk-test", srv.URL+"/v1", "gpt-5.6-terra",
+		"You are helpful.", "hello", nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("callOpenAI failed: %v", err)
+	}
+	if text != "gateway-ok" {
+		t.Errorf("text = %q, want gateway-ok", text)
+	}
+	if gotPath != "/v1/chat/completions" {
+		t.Errorf("request path = %q, want /v1/chat/completions for custom gateway without explicit opt-in", gotPath)
 	}
 }
 
@@ -611,6 +755,11 @@ func TestOpenAIResponses_PromptStatelessStatefulAndSchema(t *testing.T) {
 	if len(p.input) != 3 {
 		t.Fatalf("stateful Prompt input len = %d, want 3 (initial + user + assistant)", len(p.input))
 	}
+	for i, body := range bodies {
+		if storeVal, ok := body["store"].(bool); !ok || storeVal {
+			t.Errorf("Prompt request %d store = %v (present=%v), want false", i+1, body["store"], ok)
+		}
+	}
 }
 
 func TestOpenAIResponses_OtherBadRequestIsNotRetried(t *testing.T) {
@@ -722,9 +871,60 @@ func TestOpenAIResponses_FailedResponseStatusReturnsError(t *testing.T) {
 	}
 }
 
-func TestOpenAIResponses_PropagatesTraceparentAndHeaders(t *testing.T) {
-	var gotTraceparent, gotCustom string
+func TestOpenAIResponses_IncludeRejectedDegradesOncePerRun(t *testing.T) {
+	var mu sync.Mutex
+	var sentInclude []bool
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if storeVal, ok := body["store"].(bool); !ok || storeVal {
+			t.Errorf("store = %v (present=%v), want false", body["store"], ok)
+		}
+		_, withInclude := body["include"]
+		mu.Lock()
+		sentInclude = append(sentInclude, withInclude)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if withInclude {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{
+				"message": "Unsupported value 'reasoning.encrypted_content' in include.",
+				"param":   "include",
+				"type":    "invalid_request_error",
+			}})
+			return
+		}
+		json.NewEncoder(w).Encode(openAIResponsesText("ok", "gpt-5.6-terra", 10, 5))
+	}))
+	defer srv.Close()
+
+	p, err := newOpenAIResponsesProvider("openai", "key", srv.URL, "gpt-5.6-terra", "sys", "task", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for turn := 1; turn <= 2; turn++ {
+		if res, err := p.Chat(t.Context()); err != nil || res.Text != "ok" {
+			t.Fatalf("turn %d: text=%q err=%v, want ok", turn, res.Text, err)
+		}
+	}
+	want := []bool{true, false, false}
+	if len(sentInclude) != len(want) {
+		t.Fatalf("requests sent include = %v, want %v", sentInclude, want)
+	}
+	for i := range want {
+		if sentInclude[i] != want[i] {
+			t.Fatalf("requests sent include = %v, want %v", sentInclude, want)
+		}
+	}
+}
+
+func TestOpenAIResponses_PropagatesTraceparentAndHeaders(t *testing.T) {
+	t.Setenv("OPENAI_API_MODE", "responses")
+	var gotPath, gotTraceparent, gotCustom string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
 		gotTraceparent = r.Header.Get("traceparent")
 		gotCustom = r.Header.Get("X-Route-Tag")
 		w.Header().Set("Content-Type", "application/json")
@@ -741,6 +941,9 @@ func TestOpenAIResponses_PropagatesTraceparentAndHeaders(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("callOpenAI: %v", err)
+	}
+	if gotPath != "/responses" {
+		t.Errorf("path = %q, want /responses", gotPath)
 	}
 	if !strings.Contains(gotTraceparent, sc.TraceID().String()) {
 		t.Errorf("traceparent = %q, want trace id %s", gotTraceparent, sc.TraceID())

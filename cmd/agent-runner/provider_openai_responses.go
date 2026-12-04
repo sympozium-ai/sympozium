@@ -38,6 +38,9 @@ type openaiResponsesProvider struct {
 	// reasoningUnsupported latches once the backend rejects the reasoning
 	// parameter so later requests in the run stop sending it.
 	reasoningUnsupported bool
+	// includeUnsupported latches once a non-OpenAI Responses gateway rejects
+	// include=["reasoning.encrypted_content"] so later turns omit include.
+	includeUnsupported bool
 }
 
 // resolveOpenAIAPIMode decides whether to route through the OpenAI Responses
@@ -49,8 +52,8 @@ type openaiResponsesProvider struct {
 //  2. A baseURL whose path ends in "/responses" (explicit Responses endpoint,
 //     such as a custom gateway or Copilot proxy).
 //  3. OpenAI Responses-native models (gpt-5 family, o1-pro, o3-pro,
-//     codex-mini-latest) when targeting OpenAI (provider == "openai" or
-//     baseURL host is api.openai.com).
+//     codex-mini-latest) only when the request targets OpenAI's hosted API
+//     (api.openai.com, or provider == "openai" with no custom baseURL).
 func resolveOpenAIAPIMode(provider, baseURL, model string) (bool, string) {
 	cleanBase, hasResponsesSuffix := stripResponsesSuffix(baseURL)
 
@@ -72,11 +75,29 @@ func resolveOpenAIAPIMode(provider, baseURL, model string) (bool, string) {
 		return true, cleanBase
 	}
 
-	if (strings.EqualFold(provider, "openai") || isOpenAIHost(baseURL)) && isOpenAIResponsesModel(model) {
+	if isOpenAIDestination(provider, baseURL) && isOpenAIResponsesModel(model) {
 		return true, baseURL
 	}
 
 	return false, baseURL
+}
+
+// isOpenAIDestination reports whether the request targets OpenAI's hosted API
+// directly: either baseURL (or an SDK-level OPENAI_BASE_URL when baseURL is
+// empty) points at api.openai.com, or provider is "openai" with no custom base
+// URL so the SDK defaults to https://api.openai.com/v1. Custom gateways using
+// provider == "openai" with a non-OpenAI baseURL stay on Chat Completions
+// unless explicitly opted in via OPENAI_API_MODE=responses or a .../responses
+// base URL.
+func isOpenAIDestination(provider, baseURL string) bool {
+	effectiveBase := strings.TrimSpace(baseURL)
+	if effectiveBase == "" {
+		effectiveBase = strings.TrimSpace(getEnv("OPENAI_BASE_URL", ""))
+	}
+	if effectiveBase == "" {
+		return strings.EqualFold(provider, "openai")
+	}
+	return isOpenAIHost(effectiveBase)
 }
 
 // stripResponsesSuffix trims a trailing "/responses" path segment from baseURL
@@ -189,19 +210,53 @@ func (p *openaiResponsesProvider) applySampling(params *responses.ResponseNewPar
 	}
 }
 
-// createResponse sends a Responses API request. If the backend rejects the
-// reasoning parameter (for example a non-reasoning model reached via a
-// Responses-only gateway), it latches that for the rest of the run and retries
-// once without reasoning.
+// createResponse sends a Responses API request. If a backend rejects the
+// reasoning parameter or include=["reasoning.encrypted_content"] (for example
+// a non-reasoning model or a Responses-only gateway), it latches that for the
+// rest of the run and retries without the unsupported field.
 func (p *openaiResponsesProvider) createResponse(ctx context.Context, params responses.ResponseNewParams) (*responses.Response, error) {
-	resp, err := p.client.Responses.New(ctx, params)
-	if err != nil && params.Reasoning.Effort != "" && isResponsesReasoningUnsupportedErr(err) {
-		log.Printf("openai-responses: model %q rejected reasoning; retrying without it for the rest of this run", p.model)
-		p.reasoningUnsupported = true
-		params.Reasoning = shared.ReasoningParam{}
-		resp, err = p.client.Responses.New(ctx, params)
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err := p.client.Responses.New(ctx, params)
+		if err == nil {
+			return resp, nil
+		}
+		if params.Reasoning.Effort != "" && isResponsesReasoningUnsupportedErr(err) {
+			log.Printf("openai-responses: model %q rejected reasoning; retrying without it for the rest of this run", p.model)
+			p.reasoningUnsupported = true
+			params.Reasoning = shared.ReasoningParam{}
+			continue
+		}
+		if len(params.Include) > 0 && isResponsesIncludeUnsupportedErr(err) {
+			log.Printf("openai-responses: backend for %q rejected include=%v; retrying without include for the rest of this run", p.model, params.Include)
+			p.includeUnsupported = true
+			params.Include = nil
+			continue
+		}
+		return nil, err
 	}
-	return resp, err
+	return p.client.Responses.New(ctx, params)
+}
+
+// isResponsesIncludeUnsupportedErr reports whether err is a 400 rejecting
+// the Responses API include=["reasoning.encrypted_content"] parameter.
+func isResponsesIncludeUnsupportedErr(err error) bool {
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	if apiErr.Param == "include" || strings.HasPrefix(apiErr.Param, "include[") {
+		return true
+	}
+	msg := strings.ToLower(apiErr.Message)
+	if msg == "" {
+		msg = strings.ToLower(apiErr.Error())
+	}
+	if strings.Contains(msg, "reasoning.encrypted_content") {
+		return true
+	}
+	return strings.Contains(msg, "include") &&
+		(strings.Contains(msg, "not supported") || strings.Contains(msg, "unsupported") ||
+			strings.Contains(msg, "unrecognized") || strings.Contains(msg, "unknown"))
 }
 
 // isResponsesReasoningUnsupportedErr reports whether err is a 400 rejecting
@@ -229,6 +284,16 @@ func (p *openaiResponsesProvider) Chat(ctx context.Context) (ChatResult, error) 
 		Input: responses.ResponseNewParamsInputUnion{
 			OfInputItemList: p.input,
 		},
+		// Sympozium replays full conversation history client-side; disable
+		// server-side response retention (which /v1/responses enables by
+		// default) and request encrypted reasoning content so reasoning items
+		// round-trip across stateless multi-turn tool calls.
+		Store: openai.Bool(false),
+	}
+	if !p.includeUnsupported {
+		params.Include = []responses.ResponseIncludable{
+			responses.ResponseIncludableReasoningEncryptedContent,
+		}
 	}
 	if p.system != "" {
 		params.Instructions = openai.String(p.system)
@@ -388,6 +453,7 @@ func (p *openaiResponsesProvider) Prompt(ctx context.Context, prompt string, use
 		Input: responses.ResponseNewParamsInputUnion{
 			OfInputItemList: p.input,
 		},
+		Store: openai.Bool(false),
 	}
 	if p.system != "" {
 		params.Instructions = openai.String(p.system)
