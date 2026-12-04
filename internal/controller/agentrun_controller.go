@@ -5456,7 +5456,9 @@ func classifyFailureReason(reason string) string {
 		return "timeout"
 	case strings.Contains(r, "oom") || strings.Contains(r, "out of memory") || strings.Contains(r, "oomkilled"):
 		return "oom"
-	case strings.Contains(r, "policy") || strings.Contains(r, "denied") || strings.Contains(r, "gate hook"):
+	case strings.Contains(r, "policy") || strings.Contains(r, "tool denied") ||
+		strings.Contains(r, "denied by policy") || strings.Contains(r, "admission denied") ||
+		strings.Contains(r, "admissiondenied") || strings.Contains(r, "gate hook"):
 		return "policy"
 	case strings.Contains(r, "token budget") || strings.Contains(r, "budget exceeded") || strings.Contains(r, "quota"):
 		return "token_budget"
@@ -5468,11 +5470,39 @@ func classifyFailureReason(reason string) string {
 		strings.Contains(r, "context length") || strings.Contains(r, "api error") || strings.Contains(r, "upstream"):
 		return "llm_error"
 	case strings.Contains(r, "job not found") || strings.Contains(r, "pod") || strings.Contains(r, "image") ||
-		strings.Contains(r, "create") || strings.Contains(r, "job failed"):
+		strings.Contains(r, "job failed") || isInfraCreateFailure(r):
 		return "infra"
 	default:
 		return "other"
 	}
+}
+
+// isInfraCreateFailure reports whether a lowercased failure reason describes
+// a failure creating a Kubernetes or controller workload resource, avoiding
+// false positives on free-form messages that merely contain "create" (e.g.
+// "create a new run" or "failed to create pull request").
+func isInfraCreateFailure(r string) bool {
+	if !strings.Contains(r, "failed to create") && !strings.Contains(r, "creating ") {
+		return false
+	}
+	for _, resource := range []string{
+		"pod",
+		"job",
+		"rbac",
+		"configmap",
+		"secret",
+		"pvc",
+		"deployment",
+		"service",
+		"sandbox",
+		"role",
+		"gate verdict token",
+	} {
+		if strings.Contains(r, resource) {
+			return true
+		}
+	}
+	return false
 }
 
 // recordChannelAccess increments the channel access-control decision counter
