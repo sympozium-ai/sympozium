@@ -4234,6 +4234,8 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.input.Blur()
 				m.input.SetValue("")
 				m.suggestions = nil
+				m.historyIndex = len(m.commandHistory)
+				m.historyDraft = ""
 				return m, nil
 			case tea.KeyTab:
 				if len(m.suggestions) > 0 {

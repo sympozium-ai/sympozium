@@ -109,3 +109,22 @@ func TestInputHistory_SuggestionsKeepNavigatingSuggestions(t *testing.T) {
 		t.Fatalf("input = %q, want unchanged %q", got, "/a")
 	}
 }
+
+func TestInputHistory_EscResetsBrowsing(t *testing.T) {
+	m := historyModel()
+	m = submit(m, "/agents")
+	m = submit(m, "/policies")
+	m.input.SetValue("old draft")
+	m = press(m, tea.KeyUp)
+	m = press(m, tea.KeyEsc)
+
+	m.inputFocused = true
+	m.input.Focus()
+	m.input.SetValue("new draft")
+	if m = press(m, tea.KeyUp); m.input.Value() != "/policies" {
+		t.Fatalf("Up after Esc = %q, want %q", m.input.Value(), "/policies")
+	}
+	if m = press(m, tea.KeyDown); m.input.Value() != "new draft" {
+		t.Fatalf("Down back to the end = %q, want %q", m.input.Value(), "new draft")
+	}
+}
