@@ -2,8 +2,14 @@ package controller
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/util/yaml"
 )
 
 // TestRBACSplit_ControllerAndApiserverHaveSeparateRoles validates Fix 4:
@@ -108,5 +114,130 @@ func TestRBACSplit_ApiserverLacksRBACDelegation(t *testing.T) {
 				t.Error("apiserver ClusterRole should NOT have pods/exec access")
 			}
 		}
+	}
+}
+
+// TestPreDeleteHookRBAC_NarrowsDeploymentScaleToReleaseNamespace verifies that
+// the pre-delete hook keeps only cluster-wide Sympozium CR finalizer verbs on
+// its ClusterRole and narrows apps/deployments + deployments/scale to a
+// release-namespace Role limited to sympozium-controller-manager (issue #336).
+func TestPreDeleteHookRBAC_NarrowsDeploymentScaleToReleaseNamespace(t *testing.T) {
+	raw, err := os.ReadFile("../../charts/sympozium/templates/pre-delete-finalizers.yaml")
+	if err != nil {
+		t.Fatalf("read pre-delete-finalizers.yaml: %v", err)
+	}
+
+	rendered := string(raw)
+	rendered = strings.ReplaceAll(rendered, "{{- if .Values.rbac.create }}", "")
+	rendered = strings.ReplaceAll(rendered, "{{- end }}", "")
+	rendered = strings.ReplaceAll(rendered, `{{ include "sympozium.fullname" . }}`, "test-sympozium")
+	rendered = strings.ReplaceAll(rendered, `{{ include "sympozium.namespace" . }}`, "sympozium-system")
+	rendered = strings.ReplaceAll(rendered, `{{- include "sympozium.labels" . | nindent 4 }}`, "\n    app.kubernetes.io/name: sympozium")
+	rendered = strings.ReplaceAll(rendered, `{{ .Values.image.utility.kubectl | default "soldevelo/kubectl:1.36" | quote }}`, `"soldevelo/kubectl:1.36"`)
+
+	var (
+		clusterRole *rbacv1.ClusterRole
+		role        *rbacv1.Role
+		roleBinding *rbacv1.RoleBinding
+	)
+
+	for _, doc := range strings.Split(rendered, "\n---") {
+		doc = strings.TrimSpace(doc)
+		if doc == "" {
+			continue
+		}
+		var meta struct {
+			Kind string `json:"kind"`
+		}
+		if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+			t.Fatalf("unmarshal kind: %v\n%s", err, doc)
+		}
+		switch meta.Kind {
+		case "ServiceAccount":
+			var sa corev1.ServiceAccount
+			if err := yaml.UnmarshalStrict([]byte(doc), &sa); err != nil {
+				t.Fatalf("strict unmarshal ServiceAccount: %v", err)
+			}
+		case "ClusterRole":
+			var cr rbacv1.ClusterRole
+			if err := yaml.UnmarshalStrict([]byte(doc), &cr); err != nil {
+				t.Fatalf("strict unmarshal ClusterRole: %v", err)
+			}
+			clusterRole = &cr
+		case "ClusterRoleBinding":
+			var crb rbacv1.ClusterRoleBinding
+			if err := yaml.UnmarshalStrict([]byte(doc), &crb); err != nil {
+				t.Fatalf("strict unmarshal ClusterRoleBinding: %v", err)
+			}
+		case "Role":
+			var r rbacv1.Role
+			if err := yaml.UnmarshalStrict([]byte(doc), &r); err != nil {
+				t.Fatalf("strict unmarshal Role: %v", err)
+			}
+			role = &r
+		case "RoleBinding":
+			var rb rbacv1.RoleBinding
+			if err := yaml.UnmarshalStrict([]byte(doc), &rb); err != nil {
+				t.Fatalf("strict unmarshal RoleBinding: %v", err)
+			}
+			roleBinding = &rb
+		case "Job":
+			var job batchv1.Job
+			if err := yaml.UnmarshalStrict([]byte(doc), &job); err != nil {
+				t.Fatalf("strict unmarshal Job: %v", err)
+			}
+		default:
+			t.Fatalf("unexpected kind %q in pre-delete-finalizers.yaml", meta.Kind)
+		}
+	}
+
+	if clusterRole == nil {
+		t.Fatal("missing pre-delete ClusterRole")
+	}
+	for _, rule := range clusterRole.Rules {
+		if slices.Contains(rule.APIGroups, "apps") ||
+			slices.Contains(rule.Resources, "deployments") ||
+			slices.Contains(rule.Resources, "deployments/scale") {
+			t.Fatalf("pre-delete ClusterRole must not grant cluster-wide deployment access: %+v", rule)
+		}
+	}
+
+	if role == nil {
+		t.Fatal("missing namespaced pre-delete Role")
+	}
+	if role.Namespace != "sympozium-system" {
+		t.Errorf("Role namespace = %q, want sympozium-system", role.Namespace)
+	}
+	if role.Annotations["helm.sh/hook"] != "pre-delete" || role.Annotations["helm.sh/hook-weight"] != "-10" {
+		t.Errorf("Role hook annotations = %v, want pre-delete weight -10", role.Annotations)
+	}
+	if len(role.Rules) != 1 {
+		t.Fatalf("Role rules count = %d, want 1", len(role.Rules))
+	}
+	rule := role.Rules[0]
+	if !slices.Equal(rule.APIGroups, []string{"apps"}) ||
+		!slices.Equal(rule.Resources, []string{"deployments", "deployments/scale"}) ||
+		!slices.Equal(rule.ResourceNames, []string{"sympozium-controller-manager"}) ||
+		!slices.Equal(rule.Verbs, []string{"get", "patch"}) {
+		t.Errorf("unexpected Role rule: %+v", rule)
+	}
+
+	if roleBinding == nil {
+		t.Fatal("missing namespaced pre-delete RoleBinding")
+	}
+	if roleBinding.Namespace != "sympozium-system" {
+		t.Errorf("RoleBinding namespace = %q, want sympozium-system", roleBinding.Namespace)
+	}
+	if roleBinding.Annotations["helm.sh/hook"] != "pre-delete" || roleBinding.Annotations["helm.sh/hook-weight"] != "-10" {
+		t.Errorf("RoleBinding hook annotations = %v, want pre-delete weight -10", roleBinding.Annotations)
+	}
+	if roleBinding.RoleRef.Kind != "Role" || roleBinding.RoleRef.Name != role.Name {
+		t.Errorf("RoleBinding roleRef = %+v, want Role/%s", roleBinding.RoleRef, role.Name)
+	}
+	if len(roleBinding.Subjects) != 1 ||
+		roleBinding.Subjects[0].Kind != "ServiceAccount" ||
+		roleBinding.Subjects[0].Name != "sympozium-pre-delete" ||
+		roleBinding.Subjects[0].Namespace != "sympozium-system" {
+		t.Errorf("unexpected RoleBinding subjects: %+v", roleBinding.Subjects)
 	}
 }
