@@ -9,6 +9,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/util/yaml"
 )
 
@@ -211,15 +212,60 @@ func TestPreDeleteHookRBAC_NarrowsDeploymentScaleToReleaseNamespace(t *testing.T
 	if role.Annotations["helm.sh/hook"] != "pre-delete" || role.Annotations["helm.sh/hook-weight"] != "-10" {
 		t.Errorf("Role hook annotations = %v, want pre-delete weight -10", role.Annotations)
 	}
-	if len(role.Rules) != 1 {
-		t.Fatalf("Role rules count = %d, want 1", len(role.Rules))
+	if len(role.Rules) != 2 {
+		t.Fatalf("Role rules count = %d, want 2", len(role.Rules))
 	}
-	rule := role.Rules[0]
-	if !slices.Equal(rule.APIGroups, []string{"apps"}) ||
-		!slices.Equal(rule.Resources, []string{"deployments", "deployments/scale"}) ||
-		!slices.Equal(rule.ResourceNames, []string{"sympozium-controller-manager"}) ||
-		!slices.Equal(rule.Verbs, []string{"get", "patch"}) {
-		t.Errorf("unexpected Role rule: %+v", rule)
+	deployRule := role.Rules[0]
+	if !slices.Equal(deployRule.APIGroups, []string{"apps"}) ||
+		!slices.Equal(deployRule.Resources, []string{"deployments"}) ||
+		!slices.Equal(deployRule.ResourceNames, []string{"sympozium-controller-manager"}) ||
+		!slices.Equal(deployRule.Verbs, []string{"get", "list", "watch", "patch"}) {
+		t.Errorf("unexpected Deployment Role rule: %+v", deployRule)
+	}
+	scaleRule := role.Rules[1]
+	if !slices.Equal(scaleRule.APIGroups, []string{"apps"}) ||
+		!slices.Equal(scaleRule.Resources, []string{"deployments/scale"}) ||
+		!slices.Equal(scaleRule.ResourceNames, []string{"sympozium-controller-manager"}) ||
+		!slices.Equal(scaleRule.Verbs, []string{"get", "patch"}) {
+		t.Errorf("unexpected Deployment scale Role rule: %+v", scaleRule)
+	}
+
+	controllerSelector := fields.OneTermEqualSelector("metadata.name", "sympozium-controller-manager").String()
+	otherSelector := fields.OneTermEqualSelector("metadata.name", "other-deployment").String()
+	for _, tc := range []struct {
+		name          string
+		ns            string
+		resource      string
+		verb          string
+		resName       string
+		fieldSelector string
+		want          bool
+	}{
+		{"rollout status list named controller", "sympozium-system", "deployments", "list", "", controllerSelector, true},
+		{"rollout status watch named controller", "sympozium-system", "deployments", "watch", "", controllerSelector, true},
+		{"get named controller deployment", "sympozium-system", "deployments", "get", "sympozium-controller-manager", "", true},
+		{"patch named controller deployment", "sympozium-system", "deployments", "patch", "sympozium-controller-manager", "", true},
+		{"get named controller scale", "sympozium-system", "deployments/scale", "get", "sympozium-controller-manager", "", true},
+		{"patch named controller scale", "sympozium-system", "deployments/scale", "patch", "sympozium-controller-manager", "", true},
+		{"deny unqualified deployment list", "sympozium-system", "deployments", "list", "", "", false},
+		{"deny unqualified deployment watch", "sympozium-system", "deployments", "watch", "", "", false},
+		{"deny list other deployment", "sympozium-system", "deployments", "list", "", otherSelector, false},
+		{"deny watch other deployment", "sympozium-system", "deployments", "watch", "", otherSelector, false},
+		{"deny negated metadata.name selector", "sympozium-system", "deployments", "list", "", "metadata.name!=sympozium-controller-manager", false},
+		{"deny cross-namespace named list", "other-namespace", "deployments", "list", "", controllerSelector, false},
+		{"deny cross-namespace named watch", "other-namespace", "deployments", "watch", "", controllerSelector, false},
+		{"deny list on scale subresource", "sympozium-system", "deployments/scale", "list", "", controllerSelector, false},
+		{"deny watch on scale subresource", "sympozium-system", "deployments/scale", "watch", "", controllerSelector, false},
+		{"deny get other deployment", "sympozium-system", "deployments", "get", "other-deployment", "", false},
+		{"deny patch other deployment scale", "sympozium-system", "deployments/scale", "patch", "other-deployment", "", false},
+		{"deny delete controller deployment", "sympozium-system", "deployments", "delete", "sympozium-controller-manager", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evaluateNamespacedRoleRequest(t, role, tc.ns, "apps", tc.resource, tc.verb, tc.resName, tc.fieldSelector)
+			if got != tc.want {
+				t.Fatalf("evaluateNamespacedRoleRequest(%+v) = %v, want %v", tc, got, tc.want)
+			}
+		})
 	}
 
 	if roleBinding == nil {
@@ -240,4 +286,41 @@ func TestPreDeleteHookRBAC_NarrowsDeploymentScaleToReleaseNamespace(t *testing.T
 		roleBinding.Subjects[0].Namespace != "sympozium-system" {
 		t.Errorf("unexpected RoleBinding subjects: %+v", roleBinding.Subjects)
 	}
+}
+
+// evaluateNamespacedRoleRequest mirrors Kubernetes RequestInfo + RBAC Role
+// evaluation for namespaced requests: for list/watch without a path resource
+// name, the API server populates requestInfo.Name only when fieldSelector
+// requires an exact metadata.name match.
+func evaluateNamespacedRoleRequest(
+	t *testing.T,
+	role *rbacv1.Role,
+	ns, apiGroup, resource, verb, resName, fieldSelector string,
+) bool {
+	t.Helper()
+	if role.Namespace != ns {
+		return false
+	}
+	reqName := resName
+	if reqName == "" && (verb == "list" || verb == "watch") && fieldSelector != "" {
+		sel, err := fields.ParseSelector(fieldSelector)
+		if err != nil {
+			t.Fatalf("parse fieldSelector %q: %v", fieldSelector, err)
+		}
+		if exact, ok := sel.RequiresExactMatch("metadata.name"); ok {
+			reqName = exact
+		}
+	}
+	for _, rule := range role.Rules {
+		if !slices.Contains(rule.APIGroups, apiGroup) ||
+			!slices.Contains(rule.Resources, resource) ||
+			!slices.Contains(rule.Verbs, verb) {
+			continue
+		}
+		if len(rule.ResourceNames) > 0 && !slices.Contains(rule.ResourceNames, reqName) {
+			continue
+		}
+		return true
+	}
+	return false
 }

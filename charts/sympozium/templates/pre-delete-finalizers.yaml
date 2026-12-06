@@ -77,9 +77,17 @@ metadata:
     "helm.sh/hook-weight": "-10"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
 rules:
+  # list/watch are scoped by resourceNames: kubectl rollout status queries with
+  # fieldSelector=metadata.name=sympozium-controller-manager, which Kubernetes
+  # authorizes against resourceNames while still rejecting broad list/watch.
   - apiGroups: ["apps"]
     resources:
       - deployments
+    resourceNames:
+      - sympozium-controller-manager
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["apps"]
+    resources:
       - deployments/scale
     resourceNames:
       - sympozium-controller-manager

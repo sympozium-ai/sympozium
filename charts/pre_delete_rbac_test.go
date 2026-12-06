@@ -71,15 +71,22 @@ func TestPreDeleteHookRBACNarrowsDeploymentsToReleaseNamespace(t *testing.T) {
 	if role == nil {
 		t.Fatal("namespaced pre-delete Role not rendered")
 	}
-	if len(role.Rules) != 1 {
-		t.Fatalf("pre-delete Role rules = %d, want 1", len(role.Rules))
+	if len(role.Rules) != 2 {
+		t.Fatalf("pre-delete Role rules = %d, want 2", len(role.Rules))
 	}
-	rule := role.Rules[0]
-	if !slices.Equal(rule.APIGroups, []string{"apps"}) ||
-		!slices.Equal(rule.Resources, []string{"deployments", "deployments/scale"}) ||
-		!slices.Equal(rule.ResourceNames, []string{"sympozium-controller-manager"}) ||
-		!slices.Equal(rule.Verbs, []string{"get", "patch"}) {
-		t.Fatalf("unexpected pre-delete Role rule: %+v", rule)
+	deployRule := role.Rules[0]
+	if !slices.Equal(deployRule.APIGroups, []string{"apps"}) ||
+		!slices.Equal(deployRule.Resources, []string{"deployments"}) ||
+		!slices.Equal(deployRule.ResourceNames, []string{"sympozium-controller-manager"}) ||
+		!slices.Equal(deployRule.Verbs, []string{"get", "list", "watch", "patch"}) {
+		t.Fatalf("unexpected pre-delete Deployment Role rule: %+v", deployRule)
+	}
+	scaleRule := role.Rules[1]
+	if !slices.Equal(scaleRule.APIGroups, []string{"apps"}) ||
+		!slices.Equal(scaleRule.Resources, []string{"deployments/scale"}) ||
+		!slices.Equal(scaleRule.ResourceNames, []string{"sympozium-controller-manager"}) ||
+		!slices.Equal(scaleRule.Verbs, []string{"get", "patch"}) {
+		t.Fatalf("unexpected pre-delete Deployment scale Role rule: %+v", scaleRule)
 	}
 
 	if roleBinding == nil {
