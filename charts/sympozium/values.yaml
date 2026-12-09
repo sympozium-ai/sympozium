@@ -41,7 +41,7 @@ modelGateway:
     # NetworkPolicy admits only the gateway. Use your own database for
     # production. The gateway applies migrations 002 and 003 on each start.
     bundled:
-      image: docker.io/library/postgres@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24 # 17.11-alpine
+      image: docker.io/library/postgres:17.12-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
       storage: 1Gi
       # -- Empty uses the cluster's default StorageClass.
       storageClassName: ""

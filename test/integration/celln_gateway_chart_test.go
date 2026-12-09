@@ -11,6 +11,30 @@ import (
 	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
 )
 
+func TestGatewayBundledPostgresImage(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm required for render tests")
+	}
+	raw, err := exec.Command("helm", "template", "test", "../../charts/sympozium",
+		"-f", "../../charts/testdata/celln-fleet-values.yaml",
+		"-f", "../../charts/testdata/celln-mediation-values.yaml",
+		"--set", "modelGateway.database.secretName=", "--show-only", "templates/model-gateway-database.yaml").CombinedOutput()
+	if err != nil {
+		t.Fatalf("render: %v %s", err, raw)
+	}
+	const want = "docker.io/library/postgres:17.12-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0"
+	for _, doc := range strings.Split(string(raw), "\n---") {
+		if strings.Contains(doc, "\nkind: StatefulSet\n") {
+			for _, line := range strings.Split(doc, "\n") {
+				if strings.TrimSpace(line) == `image: "`+want+`"` {
+					return
+				}
+			}
+		}
+	}
+	t.Fatalf("expected StatefulSet container image %s", want)
+}
+
 func TestGatewayChartRequiresExplicitTrustAndRestrictsIdentity(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm required for render tests")
