@@ -28,22 +28,40 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 		wantClean  string
 	}{
 		{
-			name:      "openai gpt-5.6-terra defaults to responses",
+			name:      "unset mode keeps openai gpt-5.6-terra on chat completions",
 			provider:  "openai",
 			baseURL:   "https://api.openai.com/v1",
 			model:     "gpt-5.6-terra",
-			wantResp:  true,
+			wantResp:  false,
 			wantClean: "https://api.openai.com/v1",
 		},
 		{
-			name:      "openai gpt-5 empty baseURL defaults to responses",
+			name:      "explicit auto behaves like chat for openai gpt-5.6-terra on api.openai.com",
+			envMode:   "auto",
+			provider:  "openai",
+			baseURL:   "https://api.openai.com/v1",
+			model:     "gpt-5.6-terra",
+			wantResp:  false,
+			wantClean: "https://api.openai.com/v1",
+		},
+		{
+			name:      "explicit auto behaves like chat for openai gpt-5 with empty baseURL",
+			envMode:   "auto",
 			provider:  "openai",
 			model:     "gpt-5",
-			wantResp:  true,
+			wantResp:  false,
 			wantClean: "",
 		},
 		{
-			name:      "openai gpt-5-mini via custom gateway stays chat unless opted in",
+			name:       "unset mode with official OPENAI_BASE_URL stays on chat completions",
+			envBaseURL: "https://api.openai.com/v1",
+			provider:   "openai",
+			model:      "gpt-5.6-terra",
+			wantResp:   false,
+			wantClean:  "",
+		},
+		{
+			name:      "openai gpt-5-mini via custom gateway stays on chat completions",
 			provider:  "openai",
 			baseURL:   "http://sympozium-harness-gateway.sympozium-system.svc:8080/runs/ns/run/v1",
 			model:     "gpt-5-mini",
@@ -51,65 +69,19 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 			wantClean: "http://sympozium-harness-gateway.sympozium-system.svc:8080/runs/ns/run/v1",
 		},
 		{
-			name:      "openai gpt-5.6-terra via custom chat proxy stays chat by default",
-			provider:  "openai",
-			baseURL:   "https://gateway.internal/v1",
-			model:     "gpt-5.6-terra",
-			wantResp:  false,
-			wantClean: "https://gateway.internal/v1",
-		},
-		{
-			name:       "openai gpt-5.6-terra with custom OPENAI_BASE_URL stays chat by default",
-			envBaseURL: "https://gateway.internal/v1",
-			provider:   "openai",
-			model:      "gpt-5.6-terra",
-			wantResp:   false,
-			wantClean:  "",
-		},
-		{
-			name:       "openai gpt-5.6-terra with official OPENAI_BASE_URL defaults to responses",
-			envBaseURL: "https://api.openai.com/v1",
-			provider:   "openai",
-			model:      "gpt-5.6-terra",
-			wantResp:   true,
-			wantClean:  "",
-		},
-		{
-			name:      "openai gpt-5-mini via custom gateway with OPENAI_API_MODE=responses uses responses",
-			envMode:   "responses",
-			provider:  "openai",
-			baseURL:   "https://gateway.internal/v1",
-			model:     "gpt-5-mini",
-			wantResp:  true,
-			wantClean: "https://gateway.internal/v1",
-		},
-		{
-			name:      "openai gpt-5-mini via custom gateway with /responses suffix uses responses",
-			provider:  "openai",
+			name:      "trailing /responses baseURL stays on chat without OPENAI_API_MODE=responses",
+			envMode:   "auto",
+			provider:  "custom",
 			baseURL:   "https://gateway.internal/v1/responses",
-			model:     "gpt-5-mini",
-			wantResp:  true,
-			wantClean: "https://gateway.internal/v1",
+			model:     "gpt-5.2",
+			wantResp:  false,
+			wantClean: "https://gateway.internal/v1/responses",
 		},
 		{
-			name:      "openai prefixed gpt-5 model defaults to responses",
-			provider:  "openai",
-			model:     "openai/gpt-5.2",
-			wantResp:  true,
-			wantClean: "",
-		},
-		{
-			name:      "openai responses-only o3-pro defaults to responses",
+			name:      "openai o3-pro and codex-mini-latest stay on chat without explicit opt-in",
 			provider:  "openai",
 			model:     "o3-pro",
-			wantResp:  true,
-			wantClean: "",
-		},
-		{
-			name:      "openai o1-pro and codex-mini-latest default to responses",
-			provider:  "openai",
-			model:     "codex-mini-latest",
-			wantResp:  true,
+			wantResp:  false,
 			wantClean: "",
 		},
 		{
@@ -121,51 +93,21 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 			wantClean: "https://api.openai.com/v1",
 		},
 		{
-			name:      "openai gpt-50 does not false-match gpt-5",
+			name:      "env OPENAI_API_MODE=responses opts openai gpt-5 into responses",
+			envMode:   "responses",
 			provider:  "openai",
-			model:     "gpt-50",
-			wantResp:  false,
-			wantClean: "",
-		},
-		{
-			name:      "custom provider pointing directly at api.openai.com with gpt-5 uses responses",
-			provider:  "custom",
 			baseURL:   "https://api.openai.com/v1",
 			model:     "gpt-5.6-terra",
 			wantResp:  true,
 			wantClean: "https://api.openai.com/v1",
 		},
 		{
-			name:      "custom provider with custom router stays chat unless opted in",
-			provider:  "custom",
-			baseURL:   "https://router.internal/v1",
-			model:     "gpt-5.6-terra",
-			wantResp:  false,
-			wantClean: "https://router.internal/v1",
-		},
-		{
-			name:      "explicit trailing /v1/responses URL selects responses and strips suffix",
-			provider:  "custom",
-			baseURL:   "https://gateway.internal/v1/responses",
-			model:     "gpt-5.2",
+			name:      "env OPENAI_API_MODE=responses is trimmed and case-insensitive",
+			envMode:   " RESPONSES ",
+			provider:  "openai",
+			model:     "gpt-5",
 			wantResp:  true,
-			wantClean: "https://gateway.internal/v1",
-		},
-		{
-			name:      "explicit trailing /responses/ URL strips suffix cleanly",
-			provider:  "github-copilot",
-			baseURL:   "https://copilot-proxy.local/responses/",
-			model:     "gpt-4.1",
-			wantResp:  true,
-			wantClean: "https://copilot-proxy.local",
-		},
-		{
-			name:      "non-segment responses suffix does not false-match",
-			provider:  "custom",
-			baseURL:   "https://gateway.internal/my-responses",
-			model:     "gpt-4.1",
-			wantResp:  false,
-			wantClean: "https://gateway.internal/my-responses",
+			wantClean: "",
 		},
 		{
 			name:      "env OPENAI_API_MODE=responses forces responses for custom provider",
@@ -177,7 +119,7 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 			wantClean: "https://router.internal/v1",
 		},
 		{
-			name:      "env OPENAI_API_MODE=responses also strips trailing /responses",
+			name:      "env OPENAI_API_MODE=responses strips trailing /v1/responses",
 			envMode:   "responses",
 			provider:  "custom",
 			baseURL:   "https://router.internal/v1/responses",
@@ -186,7 +128,25 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 			wantClean: "https://router.internal/v1",
 		},
 		{
-			name:      "env OPENAI_API_MODE=chat forces chat completions for gpt-5 on api.openai.com",
+			name:      "env OPENAI_API_MODE=responses strips trailing /responses/",
+			envMode:   "responses",
+			provider:  "github-copilot",
+			baseURL:   "https://copilot-proxy.local/responses/",
+			model:     "gpt-4.1",
+			wantResp:  true,
+			wantClean: "https://copilot-proxy.local",
+		},
+		{
+			name:      "env OPENAI_API_MODE=responses does not strip non-segment /my-responses",
+			envMode:   "responses",
+			provider:  "custom",
+			baseURL:   "https://gateway.internal/my-responses",
+			model:     "gpt-4.1",
+			wantResp:  true,
+			wantClean: "https://gateway.internal/my-responses",
+		},
+		{
+			name:      "env OPENAI_API_MODE=chat stays on chat completions",
 			envMode:   "chat",
 			provider:  "openai",
 			baseURL:   "https://api.openai.com/v1",
@@ -195,7 +155,7 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 			wantClean: "https://api.openai.com/v1",
 		},
 		{
-			name:      "env OPENAI_API_MODE=chat_completions forces chat completions",
+			name:      "env OPENAI_API_MODE=chat_completions stays on chat completions",
 			envMode:   "chat_completions",
 			provider:  "openai",
 			model:     "gpt-5.2",
@@ -203,15 +163,15 @@ func TestResolveOpenAIAPIMode(t *testing.T) {
 			wantClean: "",
 		},
 		{
-			name:      "unknown OPENAI_API_MODE falls back to auto",
+			name:      "unknown OPENAI_API_MODE falls back to chat completions",
 			envMode:   "bogus",
 			provider:  "openai",
 			model:     "gpt-5.6-terra",
-			wantResp:  true,
+			wantResp:  false,
 			wantClean: "",
 		},
 		{
-			name:      "ollama and openrouter stay on chat completions by default",
+			name:      "openrouter stays on chat completions by default",
 			provider:  "openrouter",
 			model:     "openai/gpt-5",
 			wantResp:  false,
@@ -514,45 +474,50 @@ func TestCallOpenAI_GPT5WithToolsUsesResponsesAPI(t *testing.T) {
 	}
 }
 
-func TestCallOpenAI_OpenAIProviderCustomGatewayDefaultsToChatCompletions(t *testing.T) {
-	t.Setenv("OPENAI_API_MODE", "")
-	t.Setenv("OPENAI_BASE_URL", "")
+func TestCallOpenAI_AutoModeDefaultsToChatCompletions(t *testing.T) {
+	for _, mode := range []string{"", "auto"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			t.Setenv("OPENAI_API_MODE", mode)
+			t.Setenv("OPENAI_BASE_URL", "")
 
-	var gotPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"id":      "chatcmpl_1",
-			"object":  "chat.completion",
-			"created": 1700000000,
-			"model":   "gpt-5.6-terra",
-			"choices": []map[string]any{{
-				"index":         0,
-				"finish_reason": "stop",
-				"message":       map[string]any{"role": "assistant", "content": "gateway-ok"},
-			}},
-			"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]any{
+					"id":      "chatcmpl_1",
+					"object":  "chat.completion",
+					"created": 1700000000,
+					"model":   "gpt-5.6-terra",
+					"choices": []map[string]any{{
+						"index":         0,
+						"finish_reason": "stop",
+						"message":       map[string]any{"role": "assistant", "content": "chat-ok"},
+					}},
+					"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+				})
+			}))
+			defer srv.Close()
+
+			text, _, _, _, err := callOpenAI(
+				t.Context(), "openai", "sk-test", srv.URL+"/v1", "gpt-5.6-terra",
+				"You are helpful.", "hello", nil, nil,
+			)
+			if err != nil {
+				t.Fatalf("callOpenAI failed: %v", err)
+			}
+			if text != "chat-ok" {
+				t.Errorf("text = %q, want chat-ok", text)
+			}
+			if gotPath != "/v1/chat/completions" {
+				t.Errorf("request path = %q, want /v1/chat/completions when OPENAI_API_MODE=%q", gotPath, mode)
+			}
 		})
-	}))
-	defer srv.Close()
-
-	text, _, _, _, err := callOpenAI(
-		t.Context(), "openai", "sk-test", srv.URL+"/v1", "gpt-5.6-terra",
-		"You are helpful.", "hello", nil, nil,
-	)
-	if err != nil {
-		t.Fatalf("callOpenAI failed: %v", err)
-	}
-	if text != "gateway-ok" {
-		t.Errorf("text = %q, want gateway-ok", text)
-	}
-	if gotPath != "/v1/chat/completions" {
-		t.Errorf("request path = %q, want /v1/chat/completions for custom gateway without explicit opt-in", gotPath)
 	}
 }
 
 func TestOpenAIResponses_BaseURLTrailingResponsesSuffix(t *testing.T) {
+	t.Setenv("OPENAI_API_MODE", "responses")
 	for _, tc := range []struct {
 		name     string
 		suffix   string

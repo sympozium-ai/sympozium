@@ -47,57 +47,22 @@ type openaiResponsesProvider struct {
 // API instead of Chat Completions, and returns the baseURL with any trailing
 // "/responses" path segment removed so the SDK does not double it.
 //
-// Precedence:
-//  1. Explicit OPENAI_API_MODE env var ("responses" or "chat"/"chat_completions").
-//  2. A baseURL whose path ends in "/responses" (explicit Responses endpoint,
-//     such as a custom gateway or Copilot proxy).
-//  3. OpenAI Responses-native models (gpt-5 family, o1-pro, o3-pro,
-//     codex-mini-latest) only when the request targets OpenAI's hosted API
-//     (api.openai.com, or provider == "openai" with no custom baseURL).
-func resolveOpenAIAPIMode(provider, baseURL, model string) (bool, string) {
-	cleanBase, hasResponsesSuffix := stripResponsesSuffix(baseURL)
-
+// For now, "auto" (and unset) behaves like "chat" so the Responses path stays
+// explicitly opt-in via OPENAI_API_MODE=responses until it has been verified
+// against the live api.openai.com endpoint.
+func resolveOpenAIAPIMode(_, baseURL, _ string) (bool, string) {
 	switch mode := strings.ToLower(strings.TrimSpace(getEnv("OPENAI_API_MODE", ""))); mode {
-	case "", "auto":
-		// Fall through to endpoint/model detection.
 	case "responses":
-		if hasResponsesSuffix {
+		if cleanBase, ok := stripResponsesSuffix(baseURL); ok {
 			return true, cleanBase
 		}
 		return true, baseURL
-	case "chat", "chat_completions", "chat-completions":
+	case "", "auto", "chat", "chat_completions", "chat-completions":
 		return false, baseURL
 	default:
-		log.Printf("WARNING: unknown OPENAI_API_MODE %q; using auto detection (want auto, responses, or chat)", mode)
+		log.Printf("WARNING: unknown OPENAI_API_MODE %q; using chat completions (want auto, responses, or chat)", mode)
+		return false, baseURL
 	}
-
-	if hasResponsesSuffix {
-		return true, cleanBase
-	}
-
-	if isOpenAIDestination(provider, baseURL) && isOpenAIResponsesModel(model) {
-		return true, baseURL
-	}
-
-	return false, baseURL
-}
-
-// isOpenAIDestination reports whether the request targets OpenAI's hosted API
-// directly: either baseURL (or an SDK-level OPENAI_BASE_URL when baseURL is
-// empty) points at api.openai.com, or provider is "openai" with no custom base
-// URL so the SDK defaults to https://api.openai.com/v1. Custom gateways using
-// provider == "openai" with a non-OpenAI baseURL stay on Chat Completions
-// unless explicitly opted in via OPENAI_API_MODE=responses or a .../responses
-// base URL.
-func isOpenAIDestination(provider, baseURL string) bool {
-	effectiveBase := strings.TrimSpace(baseURL)
-	if effectiveBase == "" {
-		effectiveBase = strings.TrimSpace(getEnv("OPENAI_BASE_URL", ""))
-	}
-	if effectiveBase == "" {
-		return strings.EqualFold(provider, "openai")
-	}
-	return isOpenAIHost(effectiveBase)
 }
 
 // stripResponsesSuffix trims a trailing "/responses" path segment from baseURL
@@ -119,39 +84,6 @@ func stripResponsesSuffix(baseURL string) (string, bool) {
 	}
 	u.Path = trimmedPath[:len(trimmedPath)-len("/responses")]
 	return u.String(), true
-}
-
-// isOpenAIHost reports whether baseURL targets OpenAI's hosted API directly.
-func isOpenAIHost(baseURL string) bool {
-	raw := strings.TrimSpace(baseURL)
-	if raw == "" {
-		return false
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(u.Hostname(), "api.openai.com")
-}
-
-// isOpenAIResponsesModel reports whether model belongs to an OpenAI model
-// family that requires or natively targets /v1/responses (notably gpt-5.x
-// reasoning models with function tools, plus Responses-only models).
-func isOpenAIResponsesModel(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	m = strings.TrimPrefix(m, "openai/")
-	switch {
-	case m == "gpt-5", strings.HasPrefix(m, "gpt-5."), strings.HasPrefix(m, "gpt-5-"):
-		return true
-	case m == "o1-pro", strings.HasPrefix(m, "o1-pro-"):
-		return true
-	case m == "o3-pro", strings.HasPrefix(m, "o3-pro-"):
-		return true
-	case m == "codex-mini-latest":
-		return true
-	default:
-		return false
-	}
 }
 
 func newOpenAIResponsesProvider(provider, apiKey, baseURL, model, systemPrompt, task string, tools []ToolDef, headers map[string]string) (*openaiResponsesProvider, error) {
