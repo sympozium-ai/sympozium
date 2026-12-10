@@ -390,6 +390,7 @@ func main() {
 	// Resolve tool definitions.
 	var tools []ToolDef
 	if toolsEnabled {
+		loadSkillTargets()
 		tools = defaultTools()
 		// Load MCP tools from manifest if the mcp-bridge sidecar is running
 		if mcpTools := loadMCPTools("/ipc/tools/mcp-tools.json"); len(mcpTools) > 0 {
