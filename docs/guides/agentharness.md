@@ -322,6 +322,120 @@ For the complete runtime resource, see
 For the user journey, control meanings, proof shown after a run, and UX
 delivery criteria, see [AgentHarness user experience](agentharness-ux.md).
 
+## Claude subscription auth through a harness adapter
+
+Claude Pro and Team subscriptions can drive Claude Code inside Sympozium
+without a pay-per-token Anthropic API key by running Claude Code as an
+`AgentRuntime` adapter and passing a long-lived `claude setup-token` credential
+through a Kubernetes Secret.
+
+### 1. Create the setup-token Secret
+
+On a machine signed in to Claude, generate a long-lived OAuth token and store
+it under the `ANTHROPIC_API_KEY` key:
+
+```bash
+claude setup-token   # prints sk-ant-oat01-... (valid for 1 year)
+printf 'Token: '; read -rs CLAUDE_TOKEN; echo
+kubectl -n default create secret generic claude-subscription \
+  --from-literal=ANTHROPIC_API_KEY="$CLAUDE_TOKEN"
+unset CLAUDE_TOKEN
+```
+
+Copy the `sk-ant-oat01-...` token that `claude setup-token` prints in the
+terminal, not the single-use browser login code.
+
+Store the token under `ANTHROPIC_API_KEY` rather than a custom key name:
+Sympozium injects model credentials per-key via `SecretKeyRef` strictly from
+its `allowedAuthSecretKeys` allowlist (never `envFrom`). Both a Claude Code
+adapter and Sympozium's shipped `anthropic`
+[model-mediation profile](../modes/harness-adapters.md#keeping-the-model-key-out-of-the-pod)
+recognise the `sk-ant-oat` prefix under `ANTHROPIC_API_KEY` and authenticate
+with `Authorization: Bearer` instead of `x-api-key`.
+
+### 2. Register the `AgentRuntime` (and policy)
+
+Enable harness execution on a `SympoziumPolicy` with `harnessPolicy.enabled:
+true`, `harnessPolicy.allowUnmetered: true` (subscriptions have no per-token
+API bill to meter), and the exact digest-pinned adapter image in
+`imagePolicy.allowedRegistries`. Then register the `AgentRuntime`:
+
+```yaml
+apiVersion: sympozium.ai/v1alpha1
+kind: AgentRuntime
+metadata:
+  name: claude-code
+  namespace: default
+spec:
+  image: ghcr.io/acme/claude-code-adapter@sha256:<64-hex-digest>
+  contractVersion: v1alpha1
+  capabilities:
+    - persona
+    - toolFilter
+  model:
+    provider: anthropic
+    model: claude-sonnet-4-6
+    authSecretRef: claude-subscription
+  supportOwner: platform-ai@example.com
+  conformance:
+    status: conformant
+    owner: platform-ai
+```
+
+Leave `spec.model.baseURL` unset so the subscription token is sent only to
+`api.anthropic.com` (or through Sympozium's model-mediation gateway when
+enabled). Wait for `AgentRuntime` `Ready=True` before binding an Agent.
+
+### 3. Bind the runtime on the `Agent` (no API key required)
+
+The `Agent` needs no pay-per-token Anthropic API key Secret and no
+`ModelConnection`. Select the policy and runtime, keep the required
+`agents.default.model` field, and grant the subscription Secret in
+`spec.authRefs` so admission and the controller allow the harness run to use
+it:
+
+```yaml
+apiVersion: sympozium.ai/v1alpha1
+kind: Agent
+metadata:
+  name: claude-subscription-agent
+  namespace: default
+spec:
+  policyRef: claude-subscription-policy
+  runtimeRef: claude-code
+  authRefs:
+    - provider: anthropic
+      secret: claude-subscription
+  agents:
+    default:
+      model: claude-sonnet-4-6
+```
+
+Ordinary runs for this Agent (channels, schedules, UI **New Run**) inherit
+`runtimeRef` and reach Claude Code instead of the built-in `agent-runner`.
+Sympozium enforces one credential Secret per Agent (shared only with its own
+sub-agents), so create a separate Secret if you run unrelated Agents.
+
+### Limits
+
+- **Still a long-lived Secret:** A `claude setup-token` credential lasts up to
+  one year and lives in a Kubernetes Secret. Treat and rotate it like any
+  long-lived credential, and prefer
+  [model mediation](../modes/harness-adapters.md#keeping-the-model-key-out-of-the-pod)
+  (or deny shell tools such as `Bash` via `toolPolicy` for untrusted input) so
+  a prompt cannot read the credential from the pod environment.
+- **No air-gapped use (Anthropic limitation):** Subscription auth depends on
+  reaching Anthropic's online API with that long-lived OAuth token.
+  Pre-authenticated air-gapped operation without stored long-lived credentials
+  is an Anthropic limitation and is not achieved by `claude setup-token`.
+- **No in-cluster token refresh:** Sympozium does not refresh or re-issue
+  Claude OAuth tokens. When the token expires or is revoked, run
+  `claude setup-token` again and update the Secret.
+- **Adapter and plan scope:** Subscription authentication is performed by
+  Claude Code inside the harness adapter rather than Sympozium's built-in
+  `agent-runner`, and remains subject to your Claude Pro/Team/Enterprise plan
+  terms.
+
 ## Trust and capability language
 
 AgentRuntime capabilities are declarations by the adapter maintainer. They are
