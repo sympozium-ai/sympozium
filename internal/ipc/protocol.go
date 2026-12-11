@@ -20,6 +20,15 @@ import (
 // check this file itself and report ResultStatusSkipped.
 const SkipMarkerPath = "/ipc/control/skip"
 
+// BridgeReadyFile is the marker file written inside the IPC base directory once
+// the ipc-bridge sidecar has installed its fsnotify watch on /ipc/output.
+// Short-lived agent-runner paths (skip, dry-run, canary) wait for this marker
+// instead of sleeping blindly before writing /ipc/output/result.json.
+const BridgeReadyFile = "bridge.ready"
+
+// BridgeReadyPath is the standard in-pod path to BridgeReadyFile.
+const BridgeReadyPath = "/ipc/" + BridgeReadyFile
+
 // ResultStatusSkipped is the AgentResult.Status value emitted when a run is
 // skipped via SkipMarkerPath, distinguishing it from "success" and "error".
 const ResultStatusSkipped = "skipped"
