@@ -222,7 +222,7 @@ func checkLLMConnection(ctx context.Context) canaryCheck {
 	case "bedrock":
 		p, err = newBedrockProvider(ctx, model, "Respond with exactly: OK", "Say OK", nil)
 	default:
-		p, err = newOpenAIProvider(provider, apiKey, baseURL, model, "Respond with exactly: OK", "Say OK", nil, canaryHeaders)
+		p, err = newOpenAICompatProvider(provider, apiKey, baseURL, model, "Respond with exactly: OK", "Say OK", nil, canaryHeaders)
 	}
 	if err != nil {
 		return canaryCheck{Name: "LLM Connection", Status: "fail", Details: err.Error()}

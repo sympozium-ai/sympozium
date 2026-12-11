@@ -124,10 +124,12 @@ var hostedDefaultBaseURLs = map[string]string{
 	"gemini":     "https://generativelanguage.googleapis.com/v1beta/openai",
 }
 
-// newOpenAIProvider constructs an openaiProvider with the given config.
-// The provider string determines SDK defaults and telemetry tags
-// ("openai" | "lm-studio" | "ollama" | "azure-openai" | …).
-func newOpenAIProvider(provider, apiKey, baseURL, model, systemPrompt, task string, tools []ToolDef, headers map[string]string) (*openaiProvider, error) {
+// newOpenAIClient configures an OpenAI SDK client with Sympozium's retry,
+// timeout, tracing, baseURL, and custom-header defaults. Shared by the Chat
+// Completions and Responses API providers. When azureDeploymentPath is true,
+// azure-openai requests target the legacy deployment-scoped path
+// (<baseURL>/openai/deployments/<model>?api-version=...).
+func newOpenAIClient(provider, apiKey, baseURL, model string, headers map[string]string, azureDeploymentPath bool) (openai.Client, error) {
 	retries := effectiveMaxRetries(provider)
 	reqTimeout := effectiveRequestTimeout(provider)
 
@@ -142,21 +144,28 @@ func newOpenAIProvider(provider, apiKey, baseURL, model, systemPrompt, task stri
 	switch provider {
 	case "azure-openai":
 		if baseURL == "" {
-			return nil, fmt.Errorf("Azure OpenAI requires MODEL_BASE_URL to be set")
+			return openai.Client{}, fmt.Errorf("Azure OpenAI requires MODEL_BASE_URL to be set")
 		}
 		if model == "" {
-			return nil, fmt.Errorf("Azure OpenAI requires MODEL_NAME to be set")
+			return openai.Client{}, fmt.Errorf("Azure OpenAI requires MODEL_NAME to be set")
 		}
-		apiVersion := getEnv("AZURE_OPENAI_API_VERSION", "2024-06-01")
-		// azure.WithEndpoint path transform not applied in openai-go v3.22.0 — construct manually
-		deploymentURL := strings.TrimRight(baseURL, "/") + "/openai/deployments/" + model
+		targetURL := strings.TrimRight(baseURL, "/")
+		if azureDeploymentPath {
+			// azure.WithEndpoint path transform not applied in openai-go v3.22.0 — construct manually
+			targetURL += "/openai/deployments/" + model
+		}
 		opts = append(opts,
-			openaioption.WithBaseURL(deploymentURL),
+			openaioption.WithBaseURL(targetURL),
 			openaioption.WithAPIKey(apiKey),
 			openaioption.WithHeader("Api-Key", apiKey),
 		)
-		// Add API version as query parameter for all requests
-		opts = append(opts, openaioption.WithQueryAdd("api-version", apiVersion))
+		if azureDeploymentPath {
+			apiVersion := getEnv("AZURE_OPENAI_API_VERSION", "2024-06-01")
+			// Add API version as query parameter for all requests
+			opts = append(opts, openaioption.WithQueryAdd("api-version", apiVersion))
+		} else if apiVersion := getEnv("AZURE_OPENAI_API_VERSION", ""); apiVersion != "" {
+			opts = append(opts, openaioption.WithQueryAdd("api-version", apiVersion))
+		}
 	default:
 		if apiKey != "" {
 			opts = append(opts, openaioption.WithAPIKey(apiKey))
@@ -180,6 +189,28 @@ func newOpenAIProvider(provider, apiKey, baseURL, model, systemPrompt, task stri
 		opts = append(opts, openaioption.WithHeader(k, v))
 	}
 
+	return openai.NewClient(opts...), nil
+}
+
+// newOpenAICompatProvider selects between the OpenAI Responses API and Chat
+// Completions API for OpenAI and OpenAI-compatible backends.
+func newOpenAICompatProvider(provider, apiKey, baseURL, model, systemPrompt, task string, tools []ToolDef, headers map[string]string) (LLMProvider, error) {
+	if useResponses, cleanBaseURL := resolveOpenAIAPIMode(provider, baseURL, model); useResponses {
+		log.Printf("openai: routing %s/%s via Responses API", provider, model)
+		return newOpenAIResponsesProvider(provider, apiKey, cleanBaseURL, model, systemPrompt, task, tools, headers)
+	}
+	return newOpenAIProvider(provider, apiKey, baseURL, model, systemPrompt, task, tools, headers)
+}
+
+// newOpenAIProvider constructs an openaiProvider with the given config.
+// The provider string determines SDK defaults and telemetry tags
+// ("openai" | "lm-studio" | "ollama" | "azure-openai" | …).
+func newOpenAIProvider(provider, apiKey, baseURL, model, systemPrompt, task string, tools []ToolDef, headers map[string]string) (*openaiProvider, error) {
+	client, err := newOpenAIClient(provider, apiKey, baseURL, model, headers, true)
+	if err != nil {
+		return nil, err
+	}
+
 	var oaiTools []openai.ChatCompletionToolUnionParam
 	for _, t := range tools {
 		oaiTools = append(oaiTools, openai.ChatCompletionFunctionTool(shared.FunctionDefinitionParam{
@@ -197,7 +228,7 @@ func newOpenAIProvider(provider, apiKey, baseURL, model, systemPrompt, task stri
 	}
 
 	p := &openaiProvider{
-		client:      openai.NewClient(opts...),
+		client:      client,
 		provider:    provider,
 		model:       model,
 		system:      systemPrompt,

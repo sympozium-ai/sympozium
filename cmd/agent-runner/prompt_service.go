@@ -257,7 +257,7 @@ func buildLLMProvider(deps promptServiceDeps) (LLMProvider, func(), error) {
 		}
 		return p, func() {}, nil
 	default:
-		p, err := newOpenAIProvider(deps.ProviderName, deps.APIKey, deps.BaseURL, deps.Model, deps.SystemPrompt, deps.Task, deps.Tools, deps.ProviderHeaders)
+		p, err := newOpenAICompatProvider(deps.ProviderName, deps.APIKey, deps.BaseURL, deps.Model, deps.SystemPrompt, deps.Task, deps.Tools, deps.ProviderHeaders)
 		if err != nil {
 			return nil, nil, err
 		}
