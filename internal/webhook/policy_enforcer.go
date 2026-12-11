@@ -40,6 +40,7 @@ var reservedVolumeNames = map[string]struct{}{
 	"sidecar-tools":            {},
 	"harness-home":             {},
 	"sympozium-run-api-access": {},
+	"sympozium-tool-executor":  {},
 }
 
 // builtinToolNames are the tool names Sympozium may register for the agent
