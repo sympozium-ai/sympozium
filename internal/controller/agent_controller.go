@@ -3,6 +3,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"strings"
@@ -34,6 +35,11 @@ const sympoziumInstanceFinalizer = "sympozium.ai/finalizer"
 // outlives any single Agent so that concurrent reconciles don't fight
 // over ownership.
 const channelServiceAccountName = "sympozium-channel"
+
+const (
+	channelNATSSecretSuffix     = "-channel-nats"
+	maxChannelNATSSecretNameLen = 63
+)
 
 // AgentReconciler reconciles a Agent object.
 type AgentReconciler struct {
@@ -153,6 +159,9 @@ func (r *AgentReconciler) reconcileChannels(ctx context.Context, instance *sympo
 		if err := r.ensureChannelServiceAccount(ctx, instance.Namespace); err != nil {
 			return err
 		}
+		if err := r.ensureChannelNATSCredentials(ctx, instance); err != nil {
+			return err
+		}
 	}
 
 	for _, ch := range instance.Spec.Channels {
@@ -207,6 +216,9 @@ func (r *AgentReconciler) reconcileChannels(ctx context.Context, instance *sympo
 		} else if err != nil {
 			return err
 		} else {
+			if err := r.syncChannelDeployment(ctx, instance, &deploy, r.channelImage(ch.Type)); err != nil {
+				return err
+			}
 			status := "Connected"
 			if deploy.Status.ReadyReplicas == 0 {
 				status = "Disconnected"
@@ -222,13 +234,7 @@ func (r *AgentReconciler) reconcileChannels(ctx context.Context, instance *sympo
 	return nil
 }
 
-// buildChannelDeployment creates a Deployment spec for a channel pod.
-func (r *AgentReconciler) buildChannelDeployment(
-	instance *sympoziumv1alpha1.Agent,
-	ch sympoziumv1alpha1.ChannelSpec,
-	name string,
-) *appsv1.Deployment {
-	replicas := int32(1)
+func (r *AgentReconciler) channelImage(channelType string) string {
 	tag := r.ImageTag
 	if tag == "" {
 		tag = "latest"
@@ -237,7 +243,17 @@ func (r *AgentReconciler) buildChannelDeployment(
 	if registry == "" {
 		registry = "ghcr.io/sympozium-ai/sympozium"
 	}
-	image := fmt.Sprintf("%s/channel-%s:%s", registry, ch.Type, tag)
+	return fmt.Sprintf("%s/channel-%s:%s", registry, channelType, tag)
+}
+
+// buildChannelDeployment creates a Deployment spec for a channel pod.
+func (r *AgentReconciler) buildChannelDeployment(
+	instance *sympoziumv1alpha1.Agent,
+	ch sympoziumv1alpha1.ChannelSpec,
+	name string,
+) *appsv1.Deployment {
+	replicas := int32(1)
+	image := r.channelImage(ch.Type)
 
 	deploy := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -286,6 +302,13 @@ func (r *AgentReconciler) buildChannelDeployment(
 			},
 		},
 	}
+
+	// Inject NATS channel credentials from the Agent-owned Secret when bundled
+	// NATS auth is enabled on the controller.
+	deploy.Spec.Template.Spec.Containers[0].Env = append(
+		deploy.Spec.Template.Spec.Containers[0].Env,
+		channelNATSCredentialEnv(instance)...,
+	)
 
 	// Inject channel credentials from secret (if referenced)
 	if ch.ConfigRef.Secret != "" {
@@ -456,6 +479,138 @@ func (r *AgentReconciler) ensureChannelServiceAccount(ctx context.Context, names
 		return fmt.Errorf("creating channel service account: %w", err)
 	}
 	return nil
+}
+
+// channelNATSSecretName returns the Agent-owned Secret name holding the
+// subject-scoped NATS channel credentials in the Agent's namespace, truncated
+// with a deterministic hash suffix if the Agent name would exceed the 63-byte
+// Kubernetes DNS label limit.
+func channelNATSSecretName(instance *sympoziumv1alpha1.Agent) string {
+	name := instance.Name + channelNATSSecretSuffix
+	if len(name) <= maxChannelNATSSecretNameLen {
+		return name
+	}
+	sum := sha256.Sum256([]byte(instance.Name))
+	suffix := fmt.Sprintf("-%x%s", sum[:4], channelNATSSecretSuffix)
+	return strings.TrimRight(instance.Name[:maxChannelNATSSecretNameLen-len(suffix)], "-") + suffix
+}
+
+func channelNATSCredentials() (username, password string, ok bool) {
+	username, password = os.Getenv("NATS_CHANNEL_USERNAME"), os.Getenv("NATS_CHANNEL_PASSWORD")
+	return username, password, username != "" && password != ""
+}
+
+func channelNATSCredentialEnv(instance *sympoziumv1alpha1.Agent) []corev1.EnvVar {
+	if _, _, ok := channelNATSCredentials(); !ok {
+		return nil
+	}
+	secret := channelNATSSecretName(instance)
+	return []corev1.EnvVar{
+		{Name: "NATS_USERNAME", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: secret}, Key: "username",
+		}}},
+		{Name: "NATS_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: secret}, Key: "password",
+		}}},
+	}
+}
+
+func channelContainer(spec *corev1.PodSpec) *corev1.Container {
+	for i := range spec.Containers {
+		if spec.Containers[i].Name == "channel" {
+			return &spec.Containers[i]
+		}
+	}
+	return nil
+}
+
+// ensureChannelNATSCredentials copies the subject-scoped channel NATS
+// credential from the controller environment into an Agent-owned Secret in the
+// Agent's namespace. Empty controller environment keeps external or
+// unauthenticated NATS installations backward compatible.
+func (r *AgentReconciler) ensureChannelNATSCredentials(ctx context.Context, instance *sympoziumv1alpha1.Agent) error {
+	username, password, ok := channelNATSCredentials()
+	if !ok {
+		return nil
+	}
+	name := channelNATSSecretName(instance)
+	existing := &corev1.Secret{}
+	err := r.Get(ctx, client.ObjectKey{Name: name, Namespace: instance.Namespace}, existing)
+	if err == nil {
+		if string(existing.Data["username"]) == username && string(existing.Data["password"]) == password {
+			return nil
+		}
+		if existing.Data == nil {
+			existing.Data = make(map[string][]byte, 2)
+		}
+		existing.Data["username"] = []byte(username)
+		existing.Data["password"] = []byte(password)
+		if err := r.Update(ctx, existing); err != nil {
+			return fmt.Errorf("updating channel NATS credential secret: %w", err)
+		}
+		return nil
+	}
+	if !errors.IsNotFound(err) {
+		return fmt.Errorf("checking channel NATS credential secret: %w", err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: instance.Namespace,
+			Labels: map[string]string{
+				"sympozium.ai/component": "channel",
+				"sympozium.ai/instance":  instance.Name,
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			"username": []byte(username),
+			"password": []byte(password),
+		},
+	}
+	if err := controllerutil.SetControllerReference(instance, secret, r.Scheme); err != nil {
+		return fmt.Errorf("setting channel NATS credential owner: %w", err)
+	}
+	if err := r.Create(ctx, secret); err != nil && !errors.IsAlreadyExists(err) {
+		return fmt.Errorf("creating channel NATS credential secret: %w", err)
+	}
+	return nil
+}
+
+// syncChannelDeployment reconciles controller-owned settings on an existing
+// channel Deployment so Deployments created by an older controller release
+// pick up the matching channel container image (e.g. rolling off older channel
+// binaries that still request JetStream permissions) and NATS_USERNAME /
+// NATS_PASSWORD credentials without manual deletion, and drop NATS credentials
+// when channel auth is disabled. Issues at most one Update, and none when
+// already in sync.
+func (r *AgentReconciler) syncChannelDeployment(
+	ctx context.Context,
+	instance *sympoziumv1alpha1.Agent,
+	deploy *appsv1.Deployment,
+	image string,
+) error {
+	container := channelContainer(&deploy.Spec.Template.Spec)
+	if container == nil {
+		return nil
+	}
+	changed := false
+	if image != "" && container.Image != image {
+		r.Log.Info("Updating channel image", "deployment", deploy.Name, "from", container.Image, "to", image)
+		container.Image = image
+		changed = true
+	}
+	var wantUser, wantPass *corev1.EnvVar
+	if desired := channelNATSCredentialEnv(instance); len(desired) == 2 {
+		wantUser = &desired[0]
+		wantPass = &desired[1]
+	}
+	changed = syncContainerEnvVar(r.Log, deploy.Name, container, "NATS_USERNAME", wantUser) || changed
+	changed = syncContainerEnvVar(r.Log, deploy.Name, container, "NATS_PASSWORD", wantPass) || changed
+	if !changed {
+		return nil
+	}
+	return r.Update(ctx, deploy)
 }
 
 // cleanupChannelDeployments removes channel deployments owned by the instance.
@@ -716,15 +871,15 @@ func syncContainerEnvVar(log logr.Logger, deployName string, container *corev1.C
 		return false // Disabled and absent — nothing to do.
 	case want == nil:
 		container.Env = append(container.Env[:idx], container.Env[idx+1:]...)
-		log.Info("Removing memory server env", "deployment", deployName, "env", name)
+		log.Info("Removing container env", "deployment", deployName, "env", name)
 	case idx < 0:
 		container.Env = append(container.Env, *want)
-		log.Info("Adding memory server env", "deployment", deployName, "env", name)
+		log.Info("Adding container env", "deployment", deployName, "env", name)
 	case equality.Semantic.DeepEqual(container.Env[idx], *want):
 		return false // Already correct.
 	default:
 		container.Env[idx] = *want
-		log.Info("Updating memory server env", "deployment", deployName, "env", name)
+		log.Info("Updating container env", "deployment", deployName, "env", name)
 	}
 	return true
 }

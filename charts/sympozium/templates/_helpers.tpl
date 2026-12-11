@@ -150,6 +150,33 @@ NATS URL — internal or external.
 {{- end }}
 
 {{/*
+"true" when bundled NATS auth should configure the subject-scoped
+sympozium-channel user and wire channel-password into NATS and the controller.
+Always true for the chart-managed Secret (which populates channel-password on
+both fresh install and upgrade). For an operator-supplied existingSecret,
+honours an explicit boolean nats.auth.channelAccount override (for offline
+rendering such as helm template/GitOps) and otherwise enables the account only
+when lookup finds a non-empty channel-password key in the Secret.
+*/}}
+{{- define "sympozium.natsChannelAuthEnabled" -}}
+{{- if and .Values.nats.enabled .Values.nats.auth.enabled -}}
+{{- if not .Values.nats.auth.existingSecret -}}
+true
+{{- else -}}
+{{- $explicit := index .Values.nats.auth "channelAccount" -}}
+{{- if kindIs "bool" $explicit -}}
+{{- if $explicit -}}true{{- end -}}
+{{- else -}}
+{{- $existing := lookup "v1" "Secret" (include "sympozium.namespace" .) .Values.nats.auth.existingSecret -}}
+{{- if and $existing $existing.data (hasKey $existing.data "channel-password") (index $existing.data "channel-password") -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Namespace helper.
 */}}
 {{- define "sympozium.namespace" -}}
