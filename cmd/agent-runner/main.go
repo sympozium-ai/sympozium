@@ -132,6 +132,21 @@ func effectiveRunTimeout(provider string) time.Duration {
 	return 10 * time.Minute
 }
 
+// newRunContext derives the LLM execution context from the trace-bearing
+// parent context. When in-place gate retry is enabled, parked time is not
+// run time so no outer deadline is attached here — each attempt receives its
+// own timeout inside runInPlaceGateLoop, the park is bounded separately by
+// parkTimeout, and the controller's watchdog remains the outer authority.
+// Otherwise the run timeout starts here, after OTel bootstrap and pre-flight
+// memory queries complete, so startup overhead does not shrink the LLM budget
+// while still preserving the parent run span and W3C trace context.
+func newRunContext(parent context.Context, rt time.Duration, gateInPlace bool) (context.Context, context.CancelFunc) {
+	if gateInPlace {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, rt)
+}
+
 // delegateWaitBudget bounds how long delegate_to_persona and spawn_subagents
 // block on a child's IPC result. The per-edge deadline lives in the Ensemble's
 // relationships[].timeout and is enforced by the SpawnRouter, which unblocks the
@@ -448,36 +463,20 @@ func main() {
 		log.Printf("tools enabled: %d tool(s) registered", len(tools))
 	}
 
-	// Establish the run timeout, observability, and the distributed trace
-	// context BEFORE any memory auto-injection. The startup memory queries
-	// below (queryMemoryContext / queryWorkflowMemoryContext) issue real
-	// /search calls to the memory server; if the run span and the global OTel
-	// propagator are not yet set up, those calls carry no W3C traceparent and
-	// surface as orphaned single-span traces instead of nesting under the BMAD
-	// chain (ISI-1406: board observed /search and /list disconnected while
-	// /store was end-to-end). Wiring trace setup first lets the pre-flight
-	// reads join the same trace as the rest of the run.
-	rt := effectiveRunTimeout(provider)
-	log.Printf("run_timeout=%s", rt)
-	var (
-		ctx    context.Context
-		cancel context.CancelFunc
-	)
-	if gateInPlaceEnabled() {
-		// An in-place gate-retry run spends most of its life parked, and parked time is
-		// not run time. Hanging the run timeout off the root context would
-		// kill the pod while it waits for a verdict, which is exactly the pod
-		// death this design exists to avoid — so the budget moves down to each
-		// individual attempt inside runInPlaceGateLoop. The park itself is
-		// bounded separately (parkTimeout), and the controller's watchdog
-		// remains the outer authority.
-		ctx, cancel = context.WithCancel(context.Background())
-	} else {
-		ctx, cancel = context.WithTimeout(context.Background(), rt)
-	}
-	defer cancel()
+	// Establish observability and the distributed trace context BEFORE any
+	// memory auto-injection, while deferring the run-timeout clock until after
+	// OTel bootstrap and pre-flight memory queries finish. The startup memory
+	// queries below (queryMemoryContext / queryWorkflowMemoryContext) have
+	// their own 3s timeouts and issue real /search calls to the memory server;
+	// if the run span and the global OTel propagator are not yet set up, those
+	// calls carry no W3C traceparent and surface as orphaned single-span traces
+	// instead of nesting under the BMAD chain (ISI-1406: board observed /search
+	// and /list disconnected while /store was end-to-end). Wiring trace setup
+	// first lets the pre-flight reads join the same trace without eating ~6-8s
+	// of startup dial and query latency out of the LLM run timeout.
+	baseCtx := context.Background()
 
-	obs := initObservability(ctx)
+	obs := initObservability(baseCtx)
 	defer func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()
@@ -494,16 +493,16 @@ func main() {
 		}
 		prop := propagation.TraceContext{}
 		carrier := propagation.MapCarrier{"traceparent": tp}
-		ctx = prop.Extract(ctx, carrier)
+		baseCtx = prop.Extract(baseCtx, carrier)
 		if debug {
-			sc := oteltrace.SpanContextFromContext(ctx)
+			sc := oteltrace.SpanContextFromContext(baseCtx)
 			log.Printf("after extraction: traceID=%s spanID=%s remote=%v valid=%v", sc.TraceID(), sc.SpanID(), sc.IsRemote(), sc.IsValid())
 		}
 	} else if os.Getenv("DEBUG") == "true" {
 		log.Println("TRACEPARENT env var not set")
 	}
 
-	ctx, runSpan := obs.startRunSpan(ctx,
+	baseCtx, runSpan := obs.startRunSpan(baseCtx,
 		attribute.String("instance", getEnv("INSTANCE_NAME", "")),
 		attribute.String("tenant.namespace", getEnv("AGENT_NAMESPACE", "")),
 		attribute.String("model", modelName),
@@ -511,9 +510,9 @@ func main() {
 		genaiattrs.Agent(getEnv("INSTANCE_NAME", "")),
 		genaiattrs.Model(modelName),
 	)
-	writeTraceContextMetadata(ctx)
+	writeTraceContextMetadata(baseCtx)
 	detailedLog.LogAgent("span_start", map[string]any{"task": task})
-	logWithTrace(ctx, "info", "agent run started", map[string]any{
+	logWithTrace(baseCtx, "info", "agent run started", map[string]any{
 		"instance":  getEnv("INSTANCE_NAME", ""),
 		"namespace": getEnv("AGENT_NAMESPACE", ""),
 		"provider":  provider,
@@ -527,7 +526,7 @@ func main() {
 		// Auto-inject relevant memory context so the agent has immediate
 		// awareness of past findings without relying on it to call memory_search.
 		var memoryContextBlock string
-		if memCtx := queryMemoryContext(ctx, task, 3); memCtx != "" {
+		if memCtx := queryMemoryContext(baseCtx, task, 3); memCtx != "" {
 			memoryContextBlock = "\n\n## Relevant Past Context (auto-retrieved)\n\n" +
 				"The following memories were automatically retrieved based on your current task:\n\n" +
 				memCtx
@@ -577,7 +576,7 @@ func main() {
 		tools = append(tools, wfMemTools...)
 
 		// Auto-inject shared team memory context alongside private memory.
-		if wfMemCtx := queryWorkflowMemoryContext(ctx, task, 3); wfMemCtx != "" {
+		if wfMemCtx := queryWorkflowMemoryContext(baseCtx, task, 3); wfMemCtx != "" {
 			systemPrompt += "\n\n## Team Knowledge (Shared Workflow Memory)\n\n" +
 				"The following shared memories were contributed by other personas in your team:\n\n" +
 				wfMemCtx + "\n\n" +
@@ -631,6 +630,11 @@ func main() {
 	// recordSystemInstructions.
 	recordSystemInstructions(runSpan, systemPrompt)
 
+	rt := effectiveRunTimeout(provider)
+	log.Printf("run_timeout=%s", rt)
+	runCtx, cancel := newRunContext(baseCtx, rt, gateInPlaceEnabled())
+	defer cancel()
+
 	start := time.Now()
 
 	var (
@@ -656,7 +660,7 @@ func main() {
 		go func() {
 			defer promptWg.Done()
 			if promptErr := runPromptServiceLoop(promptServiceDeps{
-				Ctx:             ctx,
+				Ctx:             runCtx,
 				ProviderName:    provider,
 				APIKey:          apiKey,
 				BaseURL:         baseURL,
@@ -682,8 +686,8 @@ func main() {
 		if provider == "bedrock" && len(providerHeaders) > 0 {
 			log.Printf("WARNING: custom provider headers are not supported for the Bedrock provider")
 		}
-		responseText, inputTokens, outputTokens, toolCalls, err = runInPlaceGateLoop(ctx, promptServiceDeps{
-			Ctx:             ctx,
+		responseText, inputTokens, outputTokens, toolCalls, err = runInPlaceGateLoop(runCtx, promptServiceDeps{
+			Ctx:             runCtx,
 			ProviderName:    provider,
 			APIKey:          apiKey,
 			BaseURL:         baseURL,
@@ -694,15 +698,15 @@ func main() {
 			ProviderHeaders: providerHeaders,
 		}, rt)
 	case provider == "anthropic":
-		responseText, inputTokens, outputTokens, toolCalls, err = callAnthropic(ctx, apiKey, baseURL, modelName, systemPrompt, task, tools, providerHeaders)
+		responseText, inputTokens, outputTokens, toolCalls, err = callAnthropic(runCtx, apiKey, baseURL, modelName, systemPrompt, task, tools, providerHeaders)
 	case provider == "bedrock":
 		if len(providerHeaders) > 0 {
 			log.Printf("WARNING: custom provider headers are not supported for the Bedrock provider")
 		}
-		responseText, inputTokens, outputTokens, toolCalls, err = callBedrock(ctx, modelName, systemPrompt, task, tools)
+		responseText, inputTokens, outputTokens, toolCalls, err = callBedrock(runCtx, modelName, systemPrompt, task, tools)
 	default:
 		// OpenAI, Azure OpenAI, Ollama, LM Studio, and any OpenAI-compatible provider
-		responseText, inputTokens, outputTokens, toolCalls, err = callOpenAI(ctx, provider, apiKey, baseURL, modelName, systemPrompt, task, tools, providerHeaders)
+		responseText, inputTokens, outputTokens, toolCalls, err = callOpenAI(runCtx, provider, apiKey, baseURL, modelName, systemPrompt, task, tools, providerHeaders)
 	}
 
 	// After the main agent loop completes, the prompt service continues to
@@ -745,8 +749,10 @@ func main() {
 	// Auto-store task/response in memory server for future context.
 	// Must be synchronous — the process exits shortly after this point,
 	// so a goroutine would be killed before the HTTP POST completes.
+	// Use baseCtx so the 5s store timeout carries the run span without
+	// inheriting cancellation if runCtx expired near the deadline.
 	if res.Status == "success" && res.Response != "" {
-		autoStoreMemory(ctx, task, res.Response)
+		autoStoreMemory(baseCtx, task, res.Response)
 	}
 
 	// Extract and emit memory update before stripping markers from the response.
@@ -783,14 +789,14 @@ func main() {
 	}
 
 	if res.Status == "error" {
-		obs.recordRunMetrics(ctx, "error", getEnv("INSTANCE_NAME", ""), modelName, getEnv("AGENT_NAMESPACE", ""), elapsed.Milliseconds(), inputTokens, outputTokens)
-		logWithTrace(ctx, "error", "agent run failed", map[string]any{"error": res.Error})
+		obs.recordRunMetrics(baseCtx, "error", getEnv("INSTANCE_NAME", ""), modelName, getEnv("AGENT_NAMESPACE", ""), elapsed.Milliseconds(), inputTokens, outputTokens)
+		logWithTrace(baseCtx, "error", "agent run failed", map[string]any{"error": res.Error})
 		runSpan.End()
 		log.Printf("agent-runner finished with error: %s", res.Error)
 		os.Exit(1)
 	}
-	obs.recordRunMetrics(ctx, "success", getEnv("INSTANCE_NAME", ""), modelName, getEnv("AGENT_NAMESPACE", ""), elapsed.Milliseconds(), inputTokens, outputTokens)
-	logWithTrace(ctx, "info", "agent run succeeded", map[string]any{
+	obs.recordRunMetrics(baseCtx, "success", getEnv("INSTANCE_NAME", ""), modelName, getEnv("AGENT_NAMESPACE", ""), elapsed.Milliseconds(), inputTokens, outputTokens)
+	logWithTrace(baseCtx, "info", "agent run succeeded", map[string]any{
 		"duration_ms":   elapsed.Milliseconds(),
 		"input_tokens":  inputTokens,
 		"output_tokens": outputTokens,
