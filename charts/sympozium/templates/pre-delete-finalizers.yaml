@@ -22,6 +22,10 @@ metadata:
     "helm.sh/hook-weight": "-10"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
 rules:
+  # Cluster scope is required for Sympozium CRs because users create them in
+  # arbitrary namespaces and the hook strips finalizers with --all-namespaces.
+  # Scaling down the controller deployment is narrowed to the release-namespace
+  # Role below.
   - apiGroups: ["sympozium.ai"]
     resources:
       - skillpacks
@@ -41,11 +45,6 @@ rules:
       - sympoziumschedules/finalizers
       - sympoziumconfigs/finalizers
     verbs: ["update"]
-  - apiGroups: ["apps"]
-    resources:
-      - deployments
-      - deployments/scale
-    verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -60,6 +59,54 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
+  name: {{ include "sympozium.fullname" . }}-pre-delete
+subjects:
+  - kind: ServiceAccount
+    name: sympozium-pre-delete
+    namespace: {{ include "sympozium.namespace" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "sympozium.fullname" . }}-pre-delete
+  namespace: {{ include "sympozium.namespace" . }}
+  labels:
+    {{- include "sympozium.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-delete
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+rules:
+  # list/watch are scoped by resourceNames: kubectl rollout status queries with
+  # fieldSelector=metadata.name=sympozium-controller-manager, which Kubernetes
+  # authorizes against resourceNames while still rejecting broad list/watch.
+  - apiGroups: ["apps"]
+    resources:
+      - deployments
+    resourceNames:
+      - sympozium-controller-manager
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["apps"]
+    resources:
+      - deployments/scale
+    resourceNames:
+      - sympozium-controller-manager
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "sympozium.fullname" . }}-pre-delete
+  namespace: {{ include "sympozium.namespace" . }}
+  labels:
+    {{- include "sympozium.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-delete
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
   name: {{ include "sympozium.fullname" . }}-pre-delete
 subjects:
   - kind: ServiceAccount
