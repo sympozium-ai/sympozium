@@ -105,7 +105,10 @@ func TestModelConnectionReconciledAndSurfacedViaAPI(t *testing.T) {
 		t.Fatalf("API DiscoveredModels = %v, want 2 models", listed[0].Status.DiscoveredModels)
 	}
 
-	// Updating spec.models to a missing model must trigger re-reconciliation to ModelNotFound.
+	// Updating spec.models to an unlisted model must trigger re-reconciliation:
+	// Compatible flips to False (ModelNotFound) while Ready stays True
+	// (ModelNotAdvertised) so aliases and proxy-served models are not marked
+	// unavailable.
 	var current sympoziumv1alpha1.ModelConnection
 	if err := k8sClient.Get(testCtx, client.ObjectKey{Namespace: ns, Name: name}, &current); err != nil {
 		t.Fatalf("get connection for update: %v", err)
@@ -123,7 +126,7 @@ func TestModelConnectionReconciledAndSurfacedViaAPI(t *testing.T) {
 		ready := meta.FindStatusCondition(mc.Status.Conditions, sympoziumv1alpha1.ModelConnectionReadyCondition)
 		reach := meta.FindStatusCondition(mc.Status.Conditions, sympoziumv1alpha1.ModelConnectionReachableCondition)
 		compat := meta.FindStatusCondition(mc.Status.Conditions, sympoziumv1alpha1.ModelConnectionCompatibleCondition)
-		return ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == "ModelNotFound" &&
+		return ready != nil && ready.Status == metav1.ConditionTrue && ready.Reason == "ModelNotAdvertised" &&
 			reach != nil && reach.Status == metav1.ConditionTrue &&
 			compat != nil && compat.Status == metav1.ConditionFalse && compat.Reason == "ModelNotFound"
 	})

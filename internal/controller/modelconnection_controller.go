@@ -38,7 +38,8 @@ const (
 	maxReportedMissingModels         = 5
 	maxConditionMessageLen           = 512
 
-	anthropicAPIVersion = "2023-06-01"
+	anthropicAPIVersion      = "2023-06-01"
+	anthropicModelsPageLimit = "1000"
 )
 
 // ModelConnectionReconciler validates ModelConnection resources and records
@@ -113,11 +114,12 @@ func normalizeOriginKey(origin string) string {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 
 type modelConnectionOutcome struct {
-	ready      metav1.Condition
-	reachable  metav1.Condition
-	compatible metav1.Condition
-	discovered []string
-	requeue    time.Duration
+	ready          metav1.Condition
+	reachable      metav1.Condition
+	compatible     metav1.Condition
+	discovered     []string
+	requeue        time.Duration
+	preserveStatus bool
 }
 
 func (r *ModelConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -143,7 +145,9 @@ func (r *ModelConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	if outcome.ready.Status != metav1.ConditionTrue {
+	if outcome.preserveStatus {
+		log.V(1).Info("ModelConnection probe rate-limited; preserving previous status")
+	} else if outcome.ready.Status != metav1.ConditionTrue {
 		log.V(1).Info("ModelConnection validation did not pass", "reason", outcome.ready.Reason, "message", outcome.ready.Message)
 	}
 	if outcome.requeue > 0 {
@@ -214,7 +218,8 @@ func (r *ModelConnectionReconciler) evaluate(ctx context.Context, connection *sy
 		}, nil
 	}
 
-	return r.probeEndpoint(ctx, spec, origin, probeURL, credential), nil
+	hasPriorReady := meta.FindStatusCondition(connection.Status.Conditions, sympoziumv1alpha1.ModelConnectionReadyCondition) != nil
+	return r.probeEndpoint(ctx, spec, origin, probeURL, credential, hasPriorReady), nil
 }
 
 func (r *ModelConnectionReconciler) resolveCredential(
@@ -293,6 +298,7 @@ func (r *ModelConnectionReconciler) probeEndpoint(
 	origin string,
 	probeURL string,
 	credential []byte,
+	hasPriorReady bool,
 ) modelConnectionOutcome {
 	allowPrivate := r.isPrivateOriginAllowed(origin) && (spec.AllowInsecure || strings.HasPrefix(strings.ToLower(origin), "https://"))
 	timeout := r.probeTimeout()
@@ -372,10 +378,16 @@ func (r *ModelConnectionReconciler) probeEndpoint(
 			requeue:    r.retryInterval(),
 		}
 	case resp.StatusCode == http.StatusTooManyRequests:
+		if hasPriorReady {
+			return modelConnectionOutcome{
+				preserveStatus: true,
+				requeue:        r.retryInterval(),
+			}
+		}
 		reachMsg := "endpoint answered HTTP 429"
 		msg := "provider rate-limited the validation probe (HTTP 429)"
 		return modelConnectionOutcome{
-			ready:      cond(sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionFalse, "ProviderRateLimited", msg),
+			ready:      cond(sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionUnknown, "ProviderRateLimited", msg),
 			reachable:  cond(sympoziumv1alpha1.ModelConnectionReachableCondition, metav1.ConditionTrue, "Reachable", reachMsg),
 			compatible: cond(sympoziumv1alpha1.ModelConnectionCompatibleCondition, metav1.ConditionUnknown, "ProviderRateLimited", msg),
 			requeue:    r.retryInterval(),
@@ -473,13 +485,13 @@ func (r *ModelConnectionReconciler) probeEndpoint(
 		extra = fmt.Sprintf(" (and %d more)", len(reported)-maxReportedMissingModels)
 		reported = reported[:maxReportedMissingModels]
 	}
-	msg := truncateMessage(fmt.Sprintf("configured model(s) not advertised by endpoint: %s%s", strings.Join(reported, ", "), extra))
+	msg := truncateMessage(fmt.Sprintf("configured model(s) not listed by endpoint: %s%s; aliases or proxy-served models may still work", strings.Join(reported, ", "), extra))
 	return modelConnectionOutcome{
-		ready:      cond(sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionFalse, "ModelNotFound", msg),
+		ready:      cond(sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionTrue, "ModelNotAdvertised", msg),
 		reachable:  cond(sympoziumv1alpha1.ModelConnectionReachableCondition, metav1.ConditionTrue, "Reachable", reachMsg),
 		compatible: cond(sympoziumv1alpha1.ModelConnectionCompatibleCondition, metav1.ConditionFalse, "ModelNotFound", msg),
 		discovered: discovered,
-		requeue:    r.retryInterval(),
+		requeue:    r.recheckInterval(),
 	}
 }
 
@@ -499,8 +511,12 @@ func (r *ModelConnectionReconciler) updateStatus(
 	outcome modelConnectionOutcome,
 ) error {
 	now := metav1.NewTime(r.now().UTC())
-	connection.Status.ObservedGeneration = connection.Generation
 	connection.Status.LastCheckedTime = &now
+	if outcome.preserveStatus {
+		return r.Status().Update(ctx, connection)
+	}
+
+	connection.Status.ObservedGeneration = connection.Generation
 	connection.Status.DiscoveredModels = outcome.discovered
 
 	for _, c := range []metav1.Condition{outcome.reachable, outcome.compatible, outcome.ready} {
@@ -594,10 +610,12 @@ func modelConnectionProbeURL(spec sympoziumv1alpha1.ModelConnectionSpec) (string
 		return "", fmt.Errorf("invalid endpoint URL")
 	}
 
+	var rawQuery string
 	p := strings.TrimRight(u.Path, "/")
 	switch spec.Protocol {
 	case "anthropic-messages":
 		p = strings.TrimSuffix(p, "/messages")
+		rawQuery = "limit=" + anthropicModelsPageLimit
 	case "openai-chat":
 		for _, suffix := range []string{"/chat/completions", "/completions", "/responses"} {
 			if strings.HasSuffix(p, suffix) {
@@ -617,9 +635,10 @@ func modelConnectionProbeURL(spec sympoziumv1alpha1.ModelConnectionSpec) (string
 	}
 
 	return (&url.URL{
-		Scheme: strings.ToLower(u.Scheme),
-		Host:   u.Host,
-		Path:   p,
+		Scheme:   strings.ToLower(u.Scheme),
+		Host:     u.Host,
+		Path:     p,
+		RawQuery: rawQuery,
 	}).String(), nil
 }
 

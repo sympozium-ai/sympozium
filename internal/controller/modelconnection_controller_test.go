@@ -124,13 +124,13 @@ func TestModelConnectionProbeURL(t *testing.T) {
 			name:     "anthropic full messages",
 			protocol: "anthropic-messages",
 			endpoint: "https://api.anthropic.com/v1/messages",
-			want:     "https://api.anthropic.com/v1/models",
+			want:     "https://api.anthropic.com/v1/models?limit=1000",
 		},
 		{
 			name:     "anthropic base v1",
 			protocol: "anthropic-messages",
 			endpoint: "https://api.anthropic.com/v1/",
-			want:     "https://api.anthropic.com/v1/models",
+			want:     "https://api.anthropic.com/v1/models?limit=1000",
 		},
 		{
 			name:     "already ends in models",
@@ -262,11 +262,12 @@ func TestModelConnectionReconciler_OpenAIVerified(t *testing.T) {
 }
 
 func TestModelConnectionReconciler_AnthropicHeadersAndPagination(t *testing.T) {
-	var seenAPIKey, seenVersion, seenPath string
+	var seenAPIKey, seenVersion, seenPath, seenLimit string
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenAPIKey = r.Header.Get("x-api-key")
 		seenVersion = r.Header.Get("anthropic-version")
 		seenPath = r.URL.Path
+		seenLimit = r.URL.Query().Get("limit")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data":     []map[string]string{{"id": "claude-sonnet-4-5"}},
@@ -305,8 +306,8 @@ func TestModelConnectionReconciler_AnthropicHeadersAndPagination(t *testing.T) {
 	if res.RequeueAfter != defaultModelConnectionRecheckInterval {
 		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, defaultModelConnectionRecheckInterval)
 	}
-	if seenPath != "/v1/models" || seenAPIKey != "sk-ant-test" || seenVersion != anthropicAPIVersion {
-		t.Fatalf("got path=%q key=%q version=%q", seenPath, seenAPIKey, seenVersion)
+	if seenPath != "/v1/models" || seenLimit != anthropicModelsPageLimit || seenAPIKey != "sk-ant-test" || seenVersion != anthropicAPIVersion {
+		t.Fatalf("got path=%q limit=%q key=%q version=%q", seenPath, seenLimit, seenAPIKey, seenVersion)
 	}
 
 	var got sympoziumv1alpha1.ModelConnection
@@ -376,19 +377,19 @@ func TestModelConnectionReconciler_ModelNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if res.RequeueAfter != defaultModelConnectionRetryInterval {
-		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, defaultModelConnectionRetryInterval)
+	if res.RequeueAfter != defaultModelConnectionRecheckInterval {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, defaultModelConnectionRecheckInterval)
 	}
 
 	var got sympoziumv1alpha1.ModelConnection
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "missing-model"}, &got); err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	ready := assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionFalse, "ModelNotFound")
+	ready := assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionTrue, "ModelNotAdvertised")
 	assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionReachableCondition, metav1.ConditionTrue, "Reachable")
-	assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionCompatibleCondition, metav1.ConditionFalse, "ModelNotFound")
-	if !strings.Contains(ready.Message, "nonexistent-model") {
-		t.Fatalf("expected missing model name in message, got %q", ready.Message)
+	compat := assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionCompatibleCondition, metav1.ConditionFalse, "ModelNotFound")
+	if !strings.Contains(ready.Message, "nonexistent-model") || !strings.Contains(compat.Message, "nonexistent-model") {
+		t.Fatalf("expected missing model name in messages, got ready=%q compat=%q", ready.Message, compat.Message)
 	}
 	if len(got.Status.DiscoveredModels) != 1 || got.Status.DiscoveredModels[0] != "gpt-4o-mini" {
 		t.Fatalf("DiscoveredModels = %v, want [gpt-4o-mini]", got.Status.DiscoveredModels)
@@ -398,14 +399,15 @@ func TestModelConnectionReconciler_ModelNotFound(t *testing.T) {
 func TestModelConnectionReconciler_HTTPFailureModesDoNotEchoBody(t *testing.T) {
 	const leakedSentinel = "SECRET-SENTINEL-NEVER-ECHO"
 	cases := []struct {
-		name           string
-		statusCode     int
-		body           string
-		wantReady      string
-		wantReach      metav1.ConditionStatus
-		wantReachReas  string
-		wantCompat     metav1.ConditionStatus
-		wantCompatReas string
+		name            string
+		statusCode      int
+		body            string
+		wantReadyStatus metav1.ConditionStatus
+		wantReady       string
+		wantReach       metav1.ConditionStatus
+		wantReachReas   string
+		wantCompat      metav1.ConditionStatus
+		wantCompatReas  string
 	}{
 		{
 			name:           "401 unauthorized",
@@ -438,14 +440,15 @@ func TestModelConnectionReconciler_HTTPFailureModesDoNotEchoBody(t *testing.T) {
 			wantCompatReas: "ModelsEndpointUnavailable",
 		},
 		{
-			name:           "429 rate limited",
-			statusCode:     http.StatusTooManyRequests,
-			body:           leakedSentinel,
-			wantReady:      "ProviderRateLimited",
-			wantReach:      metav1.ConditionTrue,
-			wantReachReas:  "Reachable",
-			wantCompat:     metav1.ConditionUnknown,
-			wantCompatReas: "ProviderRateLimited",
+			name:            "429 rate limited",
+			statusCode:      http.StatusTooManyRequests,
+			body:            leakedSentinel,
+			wantReadyStatus: metav1.ConditionUnknown,
+			wantReady:       "ProviderRateLimited",
+			wantReach:       metav1.ConditionTrue,
+			wantReachReas:   "Reachable",
+			wantCompat:      metav1.ConditionUnknown,
+			wantCompatReas:  "ProviderRateLimited",
 		},
 		{
 			name:           "502 provider error",
@@ -512,7 +515,11 @@ func TestModelConnectionReconciler_HTTPFailureModesDoNotEchoBody(t *testing.T) {
 			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "test-conn"}, &got); err != nil {
 				t.Fatalf("get: %v", err)
 			}
-			assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionFalse, tc.wantReady)
+			wantReadyStatus := tc.wantReadyStatus
+			if wantReadyStatus == "" {
+				wantReadyStatus = metav1.ConditionFalse
+			}
+			assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionReadyCondition, wantReadyStatus, tc.wantReady)
 			assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionReachableCondition, tc.wantReach, tc.wantReachReas)
 			assertCondition(t, got.Status.Conditions, sympoziumv1alpha1.ModelConnectionCompatibleCondition, tc.wantCompat, tc.wantCompatReas)
 			for _, c := range got.Status.Conditions {
@@ -521,6 +528,86 @@ func TestModelConnectionReconciler_HTTPFailureModesDoNotEchoBody(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestModelConnectionReconciler_RateLimitPreservesPreviousStatus(t *testing.T) {
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		code := int(statusCode.Load())
+		w.WriteHeader(code)
+		if code == http.StatusOK {
+			_, _ = io.WriteString(w, `{"data":[{"id":"gpt-4o"}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"error":"rate limited"}`)
+	}))
+	defer srv.Close()
+
+	conn := &sympoziumv1alpha1.ModelConnection{
+		ObjectMeta: metav1.ObjectMeta{Name: "rl-conn", Namespace: "default", Generation: 2},
+		Spec: sympoziumv1alpha1.ModelConnectionSpec{
+			Provider:      "llama-server",
+			Protocol:      "openai-chat",
+			Endpoint:      srv.URL + "/v1/chat/completions",
+			AllowInsecure: true,
+			Models:        []string{"gpt-4o"},
+		},
+	}
+
+	t1 := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Minute)
+	now := t1
+
+	r, cl := newModelConnectionTestReconciler(t, conn)
+	r.AllowPrivateOrigins = map[string]bool{srv.URL: true}
+	r.Now = func() time.Time { return now }
+
+	key := types.NamespacedName{Namespace: "default", Name: "rl-conn"}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("initial Reconcile: %v", err)
+	}
+
+	var before sympoziumv1alpha1.ModelConnection
+	if err := cl.Get(context.Background(), key, &before); err != nil {
+		t.Fatalf("get after initial reconcile: %v", err)
+	}
+	readyBefore := assertCondition(t, before.Status.Conditions, sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionTrue, "Verified")
+	if before.Status.LastCheckedTime == nil || !before.Status.LastCheckedTime.Time.Equal(t1) {
+		t.Fatalf("initial LastCheckedTime = %v, want %v", before.Status.LastCheckedTime, t1)
+	}
+
+	statusCode.Store(http.StatusTooManyRequests)
+	now = t2
+
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	if err != nil {
+		t.Fatalf("429 Reconcile: %v", err)
+	}
+	if res.RequeueAfter != defaultModelConnectionRetryInterval {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, defaultModelConnectionRetryInterval)
+	}
+
+	var after sympoziumv1alpha1.ModelConnection
+	if err := cl.Get(context.Background(), key, &after); err != nil {
+		t.Fatalf("get after 429 reconcile: %v", err)
+	}
+	readyAfter := assertCondition(t, after.Status.Conditions, sympoziumv1alpha1.ModelConnectionReadyCondition, metav1.ConditionTrue, "Verified")
+	assertCondition(t, after.Status.Conditions, sympoziumv1alpha1.ModelConnectionReachableCondition, metav1.ConditionTrue, "Reachable")
+	assertCondition(t, after.Status.Conditions, sympoziumv1alpha1.ModelConnectionCompatibleCondition, metav1.ConditionTrue, "Verified")
+	if !readyAfter.LastTransitionTime.Equal(&readyBefore.LastTransitionTime) {
+		t.Fatalf("Ready LastTransitionTime changed from %v to %v on 429", readyBefore.LastTransitionTime, readyAfter.LastTransitionTime)
+	}
+	if after.Status.ObservedGeneration != 2 {
+		t.Fatalf("ObservedGeneration = %d, want 2", after.Status.ObservedGeneration)
+	}
+	if len(after.Status.DiscoveredModels) != 1 || after.Status.DiscoveredModels[0] != "gpt-4o" {
+		t.Fatalf("DiscoveredModels = %v, want [gpt-4o]", after.Status.DiscoveredModels)
+	}
+	if after.Status.LastCheckedTime == nil || !after.Status.LastCheckedTime.Time.Equal(t2) {
+		t.Fatalf("LastCheckedTime after 429 = %v, want %v", after.Status.LastCheckedTime, t2)
 	}
 }
 
