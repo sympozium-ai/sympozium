@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/sympozium-ai/sympozium/internal/ipc"
 )
 
 // canaryResult is the structured JSON output of a canary health check run.
@@ -285,8 +287,8 @@ func resolveAPIKey() string {
 
 func emitCanaryResult(result string) {
 	log.Println("canary mode — running health checks")
-	// Brief pause for ipc-bridge sidecar setup.
-	time.Sleep(3 * time.Second)
+	// Wait for the ipc-bridge sidecar to signal that its /ipc/output watch is active.
+	waitForBridgeReady(context.Background(), ipc.BridgeReadyPath, defaultBridgeReadyTimeout)
 
 	res := agentResult{
 		Status:   "success",

@@ -246,9 +246,9 @@ func main() {
 	// tokens; the controller marks the AgentRun as Skipped.
 	if reason, skip := readSkipMarker(ipc.SkipMarkerPath); skip {
 		log.Printf("SKIP mode — preRun hook requested skip: %s", reason)
-		// Brief pause to let the ipc-bridge sidecar set up its fsnotify
-		// watches on /ipc/output/ before we write the result and exit.
-		time.Sleep(3 * time.Second)
+		// Wait for the ipc-bridge sidecar to signal that its /ipc/output
+		// fsnotify watch is installed before writing result.json and exiting.
+		waitForBridgeReady(context.Background(), ipc.BridgeReadyPath, defaultBridgeReadyTimeout)
 		res := agentResult{
 			Status:   ipc.ResultStatusSkipped,
 			Response: reason,
@@ -319,10 +319,10 @@ func main() {
 	// Used to trace sequential pipeline execution paths.
 	if getEnv("DRY_RUN", "") == "true" {
 		log.Println("DRY RUN mode — skipping LLM call")
-		// Brief pause to let the ipc-bridge sidecar set up its fsnotify
-		// watches on /ipc/output/ — the agent normally takes seconds to
+		// Wait for the ipc-bridge sidecar to signal that its /ipc/output
+		// fsnotify watch is installed — the agent normally takes seconds to
 		// minutes before writing results, but dry run exits in microseconds.
-		time.Sleep(3 * time.Second)
+		waitForBridgeReady(context.Background(), ipc.BridgeReadyPath, defaultBridgeReadyTimeout)
 		persona := getEnv("INSTANCE_NAME", "unknown")
 		detailedLog.LogAgent("dry_run", map[string]any{"task": task, "persona": persona})
 		res := agentResult{
@@ -862,6 +862,25 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// defaultBridgeReadyTimeout bounds how long short-lived agent-runner paths
+// (skip, dry-run, canary) wait for ipc-bridge to signal that its /ipc/output
+// watch is active before falling back to writing result.json directly (e.g.
+// standalone runs or pods running an older ipc-bridge image).
+const defaultBridgeReadyTimeout = 5 * time.Second
+
+// waitForBridgeReady waits for ipc-bridge to create readyPath before writing
+// /ipc/output/result.json. Timeout is non-fatal so standalone invocations and
+// mixed-version pods still complete via /ipc/output/result.json and stdout.
+func waitForBridgeReady(ctx context.Context, readyPath string, timeout time.Duration) bool {
+	if ipc.WaitForBridgeReady(ctx, readyPath, timeout) {
+		return true
+	}
+	if ctx.Err() == nil {
+		log.Printf("WARNING: ipc-bridge readiness marker %s not observed within %s; proceeding", readyPath, timeout)
+	}
+	return false
 }
 
 // readSkipMarker reports whether a preRun hook requested the run be skipped by

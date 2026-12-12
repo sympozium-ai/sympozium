@@ -9,10 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+
+	"github.com/sympozium-ai/sympozium/internal/ipc"
 )
 
 func TestGetEnv(t *testing.T) {
@@ -1319,4 +1322,25 @@ func TestResolveProviderAPIKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWaitForBridgeReady(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("returns true when marker is present", func(t *testing.T) {
+		readyPath := filepath.Join(dir, ipc.BridgeReadyFile)
+		if err := os.WriteFile(readyPath, []byte("ready\n"), 0o644); err != nil {
+			t.Fatalf("write ready marker: %v", err)
+		}
+		if !waitForBridgeReady(context.Background(), readyPath, time.Second) {
+			t.Fatal("expected waitForBridgeReady to return true when marker exists")
+		}
+	})
+
+	t.Run("returns false without blocking indefinitely when marker is absent", func(t *testing.T) {
+		missingPath := filepath.Join(dir, "missing.ready")
+		if waitForBridgeReady(context.Background(), missingPath, 50*time.Millisecond) {
+			t.Fatal("expected waitForBridgeReady to return false when marker never appears")
+		}
+	})
 }
