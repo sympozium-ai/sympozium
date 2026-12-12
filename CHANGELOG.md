@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.2](https://github.com/sympozium-ai/sympozium/compare/v0.13.1...v0.13.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ipc:** replace 3s bridge startup sleep with readiness signal ([#729](https://github.com/sympozium-ai/sympozium/issues/729)) ([0b19e89](https://github.com/sympozium-ai/sympozium/commit/0b19e89fc773c256d7d5d17809434a3f49dfc78c))
+
 ## [0.13.1](https://github.com/sympozium-ai/sympozium/compare/v0.13.0...v0.13.1) (2026-12-11)
 
 
