@@ -70,6 +70,7 @@ rules:
     resources:
       - agents/status
       - agentruntimes/status
+      - modelconnections/status
       - harnesssessions/status
       - agentruns/status
       - sympoziumpolicies/status
@@ -251,6 +252,7 @@ rules:
     resources:
       - agents/status
       - agentruntimes/status
+      - modelconnections/status
       - harnesssessions/status
       - agentruns/status
       - sympoziumpolicies/status
