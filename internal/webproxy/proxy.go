@@ -107,6 +107,23 @@ func (p *Proxy) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// completedEventResult decodes the fields webproxy inspects from an
+// ipc.AgentResult payload on TopicAgentRunCompleted.
+type completedEventResult struct {
+	Status   string `json:"status"`
+	Response string `json:"response"`
+}
+
+// skippedRunMessage formats an explicit message when a preRun lifecycle hook
+// skips the AgentRun while the web proxy is actively waiting for an answer.
+func skippedRunMessage(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return "agent run skipped"
+	}
+	return "agent run skipped: " + reason
+}
+
 // writeError writes a JSON error response.
 func writeError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
