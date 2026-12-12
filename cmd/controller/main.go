@@ -319,6 +319,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := (&controller.ModelConnectionReconciler{
+		Client:              mgr.GetClient(),
+		APIReader:           mgr.GetAPIReader(),
+		Scheme:              mgr.GetScheme(),
+		Log:                 ctrl.Log.WithName("controllers").WithName("ModelConnection"),
+		AllowPrivateOrigins: controller.ParsePrivateOriginsEnv(os.Getenv("SYMPOZIUM_PRIVATE_ORIGINS")),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "ModelConnection")
+		os.Exit(1)
+	}
+
 	if err := (&controller.HarnessSessionReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
