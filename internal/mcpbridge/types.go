@@ -113,7 +113,8 @@ type MCPInitializeResult struct {
 
 // MCPToolsListResult is the response from tools/list.
 type MCPToolsListResult struct {
-	Tools []MCPTool `json:"tools"`
+	Tools      []MCPTool `json:"tools"`
+	NextCursor string    `json:"nextCursor,omitempty"`
 }
 
 // MCPTool is a tool definition returned by an MCP server.
