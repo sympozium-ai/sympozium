@@ -196,14 +196,11 @@ token through a user-assigned managed identity.
     `az login --federated-token`, using the projected token, and then requests an access
     token for Azure DevOps.
 
-## Example: Vault Kubernetes auth
+## Example: Hshicorp Vault Kubernetes auth
 
-!!! note
-    This example follows Vault's Kubernetes auth documentation. It has not been run against
-    a live Vault.
+A skill wants to access any resource using a secret . That secret is say placed in Hashicorp Vault , which has kubernetes auth configured . To achieve this a skill sidecar logs in to Vault with a token for the shared account. Bind a Vault role tothe Agent's account name and namespace, and to the audience the sidecar's token will carry:
 
-A skill sidecar logs in to Vault with a token for the shared account. Bind a Vault role to
-the Agent's account name and namespace, and to the audience the sidecar's token will carry:
+A rough example looks like below , where you bound the Agent's service account to a specific vault policy using a vault role.
 
 ```bash
 vault write auth/kubernetes/role/docs-updater \
@@ -237,9 +234,9 @@ sidecar:
       readOnly: true
 ```
 
-Inside the sidecar, `vault write auth/kubernetes/login role=docs-updater
-jwt=@/var/run/secrets/vault/token` returns a Vault token. Because every run of the Agent,
-and every sub-agent, uses the same account, one role covers all of them.
+Inside the sidecar, you can get a vault token by Posting the vault login url with the serviceaccounts role and its jwt `role=docs-updater
+jwt=@/var/run/secrets/vault/token`. Because every run of the Agent,
+and every sub-agent, uses the same account, one role covers all of them. 
 
 ## Security considerations
 
