@@ -26,6 +26,11 @@ var clientTracer = otel.Tracer("sympozium.ai/mcp-client")
 // MaxResponseSize is the default maximum response body size (1MB).
 const MaxResponseSize = 1 << 20
 
+// maxToolsListPages bounds cursor-based tools/list pagination against runaway servers.
+const maxToolsListPages = 100
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
 // Client communicates with a single MCP server via JSON-RPC 2.0 Streamable HTTP.
 type Client struct {
 	serverConfig ServerConfig
@@ -86,13 +91,32 @@ func (c *Client) initialize(ctx context.Context) error {
 	return nil
 }
 
-// listTools sends the tools/list request and returns discovered tools.
+// listTools sends tools/list requests, following nextCursor pagination until exhausted.
 func (c *Client) listTools(ctx context.Context) ([]MCPTool, error) {
-	var result MCPToolsListResult
-	if err := c.call(ctx, "tools/list", nil, &result); err != nil {
-		return nil, err
+	var all []MCPTool
+	var cursor string
+	seenCursors := make(map[string]struct{})
+
+	for range maxToolsListPages {
+		var params any
+		if cursor != "" {
+			params = map[string]string{"cursor": cursor}
+		}
+		var result MCPToolsListResult
+		if err := c.call(ctx, "tools/list", params, &result); err != nil {
+			return nil, err
+		}
+		all = append(all, result.Tools...)
+		if result.NextCursor == "" {
+			return all, nil
+		}
+		if _, dup := seenCursors[result.NextCursor]; dup {
+			return nil, fmt.Errorf("tools/list pagination loop detected (duplicate cursor %q)", result.NextCursor)
+		}
+		seenCursors[result.NextCursor] = struct{}{}
+		cursor = result.NextCursor
 	}
-	return result.Tools, nil
+	return nil, fmt.Errorf("tools/list pagination exceeded %d pages", maxToolsListPages)
 }
 
 // callTool sends a tools/call request.
@@ -138,26 +162,7 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 		return fmt.Errorf("creating HTTP request: %w", err)
 	}
 
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json, text/event-stream")
-
-	// Set session ID if we have one from a previous response
-	c.mu.Lock()
-	sid := c.sessionID
-	c.mu.Unlock()
-	if sid != "" {
-		httpReq.Header.Set("Mcp-Session-Id", sid)
-	}
-
-	// Apply auth
-	c.applyAuth(httpReq)
-
-	// Apply custom headers
-	for k, v := range c.serverConfig.Headers {
-		httpReq.Header.Set(k, v)
-	}
-	// Propagate W3C trace context to MCP server
-	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpReq.Header))
+	c.applyRequestHeaders(ctx, httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
@@ -167,12 +172,7 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 	}
 	defer resp.Body.Close()
 
-	// Capture session ID from response
-	if newSID := resp.Header.Get("Mcp-Session-Id"); newSID != "" {
-		c.mu.Lock()
-		c.sessionID = newSID
-		c.mu.Unlock()
-	}
+	c.captureSessionID(resp)
 
 	// Read response with size limit
 	limited := io.LimitReader(resp.Body, MaxResponseSize+1)
@@ -198,34 +198,26 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 		return err
 	}
 
-	// Handle SSE responses (Content-Type: text/event-stream)
-	// MCP servers may respond with SSE even when Accept includes application/json
-	actualBody := respBody
-	ct := resp.Header.Get("Content-Type")
-	if strings.Contains(ct, "text/event-stream") || (len(respBody) > 0 && respBody[0] != '{' && respBody[0] != '[') {
-		// Parse SSE: look for "data: {...}" lines
-		for _, line := range strings.Split(string(respBody), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "data: ") {
-				data := strings.TrimPrefix(line, "data: ")
-				if len(data) > 0 && data[0] == '{' {
-					actualBody = []byte(data)
-					break
-				}
-			}
-		}
-		if bytes.Equal(actualBody, respBody) && (len(actualBody) == 0 || actualBody[0] != '{') {
-			preview := string(respBody)
+	// Handle SSE responses (Content-Type: text/event-stream) as well as plain JSON
+	// responses that may carry a leading UTF-8 BOM or whitespace.
+	trimmedBody := bytes.TrimSpace(bytes.TrimPrefix(respBody, utf8BOM))
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	var rpcResp JSONRPCResponse
+	if strings.Contains(ct, "text/event-stream") || (len(trimmedBody) > 0 && trimmedBody[0] != '{' && trimmedBody[0] != '[') {
+		events := parseSSEEvents(respBody)
+		matched, err := selectSSEJSONRPCResponse(events, id)
+		if err != nil {
+			preview := string(trimmedBody)
 			if len(preview) > 200 {
 				preview = preview[:200]
 			}
-			return fmt.Errorf("SSE response contained no JSON-RPC data: %s", preview)
+			return fmt.Errorf("%w: %s", err, preview)
 		}
-	}
-
-	var rpcResp JSONRPCResponse
-	if err := json.Unmarshal(actualBody, &rpcResp); err != nil {
-		return fmt.Errorf("parsing JSON-RPC response: %w", err)
+		rpcResp = *matched
+	} else {
+		if err := json.Unmarshal(trimmedBody, &rpcResp); err != nil {
+			return fmt.Errorf("parsing JSON-RPC response: %w", err)
+		}
 	}
 
 	if rpcResp.Error != nil {
@@ -261,24 +253,155 @@ func (c *Client) notify(ctx context.Context, method string) error {
 		return err
 	}
 
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json, text/event-stream")
-	c.mu.Lock()
-	sid := c.sessionID
-	c.mu.Unlock()
-	if sid != "" {
-		httpReq.Header.Set("Mcp-Session-Id", sid)
-	}
-	c.applyAuth(httpReq)
+	c.applyRequestHeaders(ctx, httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		return err
 	}
-	// Drain body to enable connection reuse
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	defer resp.Body.Close()
+
+	c.captureSessionID(resp)
+
+	// Drain bounded body to enable connection reuse and capture any error preview.
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseSize))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		errBody := string(respBody)
+		if len(errBody) > 512 {
+			errBody = errBody[:512] + "...(truncated)"
+		}
+		return fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, c.serverConfig.URL, errBody)
+	}
 	return nil
+}
+
+func (c *Client) applyRequestHeaders(ctx context.Context, req *http.Request) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+
+	c.mu.Lock()
+	sid := c.sessionID
+	c.mu.Unlock()
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
+
+	c.applyAuth(req)
+
+	for k, v := range c.serverConfig.Headers {
+		req.Header.Set(k, v)
+	}
+
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
+}
+
+func (c *Client) captureSessionID(resp *http.Response) {
+	if newSID := resp.Header.Get("Mcp-Session-Id"); newSID != "" {
+		c.mu.Lock()
+		c.sessionID = newSID
+		c.mu.Unlock()
+	}
+}
+
+// parseSSEEvents splits an SSE stream into event data payloads per the W3C SSE spec:
+// CRLF/LF/CR line breaks, optional single space after "data:", multi-line data
+// joined with "\n", comments ignored, and events flushed on blank lines or EOF.
+func parseSSEEvents(body []byte) []string {
+	text := string(bytes.TrimPrefix(body, utf8BOM))
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+
+	var events []string
+	var dataLines []string
+	hasData := false
+
+	flush := func() {
+		if hasData {
+			events = append(events, strings.Join(dataLines, "\n"))
+			dataLines = nil
+			hasData = false
+		}
+	}
+
+	for _, line := range strings.Split(text, "\n") {
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, val, hasColon := strings.Cut(line, ":")
+		if !hasColon {
+			field, val = line, ""
+		} else {
+			val = strings.TrimPrefix(val, " ")
+		}
+		if field == "data" {
+			dataLines = append(dataLines, val)
+			hasData = true
+		}
+	}
+	flush()
+	return events
+}
+
+// selectSSEJSONRPCResponse selects the JSON-RPC response matching reqID from
+// parsed SSE event payloads, skipping server notifications and server-initiated
+// requests. Falls back to an id-less JSON-RPC response (e.g. an error with null id)
+// only if no exact reqID match is present.
+func selectSSEJSONRPCResponse(events []string, reqID int64) (*JSONRPCResponse, error) {
+	type rpcEnvelope struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      *int64          `json:"id"`
+		Method  string          `json:"method,omitempty"`
+		Result  json.RawMessage `json:"result,omitempty"`
+		Error   *JSONRPCError   `json:"error,omitempty"`
+	}
+
+	var fallback *JSONRPCResponse
+	var parseErr error
+
+	for _, raw := range events {
+		payload := bytes.TrimSpace([]byte(raw))
+		if len(payload) == 0 || payload[0] != '{' {
+			continue
+		}
+		var env rpcEnvelope
+		if err := json.Unmarshal(payload, &env); err != nil {
+			if parseErr == nil {
+				parseErr = err
+			}
+			continue
+		}
+		// Notifications and server-initiated requests carry a method and are not responses.
+		if env.Method != "" {
+			continue
+		}
+		resp := &JSONRPCResponse{
+			JSONRPC: env.JSONRPC,
+			ID:      env.ID,
+			Result:  env.Result,
+			Error:   env.Error,
+		}
+		if env.ID != nil {
+			if *env.ID == reqID {
+				return resp, nil
+			}
+			continue
+		}
+		if fallback == nil && (len(env.Result) > 0 || env.Error != nil) {
+			fallback = resp
+		}
+	}
+
+	if fallback != nil {
+		return fallback, nil
+	}
+	if parseErr != nil {
+		return nil, fmt.Errorf("parsing JSON-RPC SSE response: %w", parseErr)
+	}
+	return nil, fmt.Errorf("SSE response contained no matching JSON-RPC response")
 }
 
 // applyAuth adds authentication headers to the request.
