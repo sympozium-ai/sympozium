@@ -433,10 +433,13 @@ type AgentRunStatus struct {
 	// +optional
 	Phase AgentRunPhase `json:"phase,omitempty"`
 
-	// ServiceAccountName is the run's own ServiceAccount, chosen once by the
-	// controller. Runs whose policy allows skill Secret access use the
-	// sympozium-trusted-run- prefix, which the chart's admission policy does
-	// not restrict; all others use sympozium-run-.
+	// ServiceAccountName is the ServiceAccount the run's pods use, chosen once
+	// by the controller. By default it is the run's own account. Runs whose
+	// policy allows skill Secret access use the sympozium-trusted-run- prefix,
+	// which the chart's admission policy does not restrict; all others use
+	// sympozium-run-. When the Agent sets spec.identity.serviceAccount.mode to
+	// PerAgent, it is the Agent's shared account instead:
+	// sympozium-trusted-agent-<agent> or sympozium-agent-<agent>.
 	// +optional
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 

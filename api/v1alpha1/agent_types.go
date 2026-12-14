@@ -104,6 +104,60 @@ type AgentSpec struct {
 	// behaviour. Changes here do not mutate already-live native Celln parents.
 	// +optional
 	Execution *AgentExecutionDefaults `json:"execution,omitempty"`
+
+	// Identity configures the Kubernetes identity AgentRun pods of this Agent
+	// run as. When omitted, every AgentRun gets its own ServiceAccount.
+	// +optional
+	Identity *AgentIdentitySpec `json:"identity,omitempty"`
+}
+
+// Values for AgentServiceAccountSpec.Mode.
+const (
+	// ServiceAccountModePerRun gives every AgentRun its own ServiceAccount
+	// (the default).
+	ServiceAccountModePerRun = "PerRun"
+	// ServiceAccountModePerAgent gives every AgentRun of the Agent, including
+	// the sub-agents it spawns, one controller-managed ServiceAccount.
+	ServiceAccountModePerAgent = "PerAgent"
+)
+
+// AgentIdentitySpec configures the Kubernetes identity of an Agent's runs.
+type AgentIdentitySpec struct {
+	// ServiceAccount selects the ServiceAccount AgentRun pods run as.
+	// +optional
+	ServiceAccount *AgentServiceAccountSpec `json:"serviceAccount,omitempty"`
+}
+
+// AgentServiceAccountSpec selects how AgentRun pods get a ServiceAccount.
+//
+// With PerAgent, the controller creates and owns one ServiceAccount per Agent
+// (separately for restricted and trusted Secret access) whose name is
+// predictable, so a cloud federated credential can be created for it before
+// any run exists. Concurrent runs of the Agent share that one identity, and
+// anyone able to create an Agent or an AgentRun for the Agent in the namespace
+// can assume it.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || (has(self.mode) && self.mode == 'PerAgent')",message="annotations apply only when mode is PerAgent"
+type AgentServiceAccountSpec struct {
+	// Mode is PerRun (default) or PerAgent.
+	// +kubebuilder:validation:Enum=PerRun;PerAgent
+	// +kubebuilder:default=PerRun
+	// +optional
+	Mode string `json:"mode,omitempty"`
+
+	// Annotations are set on the managed ServiceAccount, for example
+	// azure.workload.identity/client-id for AKS Workload Identity. They are
+	// applied after annotations copied from the namespace's sympozium-agent
+	// ServiceAccount, and win on conflict.
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
+// UsesPerAgentServiceAccount reports whether the Agent explicitly opted in to
+// a controller-managed ServiceAccount shared by its runs.
+func (a *Agent) UsesPerAgentServiceAccount() bool {
+	return a != nil && a.Spec.Identity != nil && a.Spec.Identity.ServiceAccount != nil &&
+		a.Spec.Identity.ServiceAccount.Mode == ServiceAccountModePerAgent
 }
 
 // MCPServerRef references a remote MCP server for tool integration.

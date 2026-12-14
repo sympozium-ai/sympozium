@@ -1105,7 +1105,7 @@ func (r *AgentRunReconciler) startJob(ctx context.Context, log logr.Logger, agen
 	// Setup shared with the agentSandbox backend — see prepareRunPrerequisites.
 	prereqs, err := r.prepareRunPrerequisites(ctx, log, span, agentRun)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.failOnIdentityRefusal(ctx, agentRun, err)
 	}
 
 	// Server mode is only used when explicitly set on the spec (e.g. by the
@@ -3038,14 +3038,7 @@ const (
 )
 
 func runServiceAccountName(prefix string, agentRun *sympoziumv1alpha1.AgentRun) string {
-	const maxDNSSubdomainLength = 253
-	name := prefix + agentRun.Name
-	if len(name) <= maxDNSSubdomainLength {
-		return name
-	}
-	sum := sha256.Sum256([]byte(agentRun.Name))
-	suffix := fmt.Sprintf("-%x", sum[:8])
-	return strings.TrimRight(name[:maxDNSSubdomainLength-len(suffix)], "-") + suffix
+	return boundedAccountName(prefix, agentRun.Name)
 }
 
 func agentRunNATSBridgeSecretName(agentRun *sympoziumv1alpha1.AgentRun) string {
@@ -3098,25 +3091,47 @@ func (r *AgentRunReconciler) ensureNATSBridgeCredentials(ctx context.Context, ag
 	return nil
 }
 
-// ensureAgentServiceAccount creates a unique ServiceAccount owned by the run.
-// If the legacy namespace-level account exists, its annotations are copied so
-// existing cloud workload-identity configuration continues to apply. The
-// shared account itself is never selected by an AgentRun pod or RoleBinding.
+// ensureAgentServiceAccount makes sure the run's ServiceAccount exists.
+//
+// By default that is a unique account owned by the run. If the legacy
+// namespace-level account exists, its annotations are copied so existing cloud
+// workload-identity configuration continues to apply. The shared account itself
+// is never selected by an AgentRun pod or RoleBinding.
+//
+// An Agent that sets spec.identity.serviceAccount.mode to PerAgent instead has
+// every run of it, sub-agents included, use the Agent's own account (see
+// agent_identity.go). A delegate_to_persona child belongs to its target Agent,
+// so it takes that Agent's identity and never the delegating Agent's.
 func (r *AgentRunReconciler) ensureAgentServiceAccount(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun) error {
 	if agentRun.Status.ServiceAccountName == "" {
-		allowed, err := r.skillSecretAccessAllowed(ctx, agentRun)
-		if err != nil {
-			return err
+		var agent sympoziumv1alpha1.Agent
+		agentFound := true
+		if err := r.Get(ctx, client.ObjectKey{Namespace: agentRun.Namespace, Name: agentRun.Spec.AgentRef}, &agent); err != nil {
+			if !errors.IsNotFound(err) {
+				return err
+			}
+			agentFound = false
+		}
+		allowed := false
+		if agentFound {
+			var err error
+			if allowed, err = r.agentSkillSecretAccessAllowed(ctx, &agent); err != nil {
+				return err
+			}
 		}
 		prefix := restrictedRunAccountPrefix
 		if allowed {
 			prefix = trustedRunAccountPrefix
 		}
+		accountName := runServiceAccountName(prefix, agentRun)
+		if agentFound && agent.UsesPerAgentServiceAccount() {
+			accountName = agentServiceAccountName(&agent, allowed)
+		}
 		// Update a copy: Status().Update overwrites its argument with the stored
 		// object, which would discard the spec that reconcilePending resolved in
 		// memory (the harness task, the modelRef endpoint).
 		record := agentRun.DeepCopy()
-		record.Status.ServiceAccountName = runServiceAccountName(prefix, agentRun)
+		record.Status.ServiceAccountName = accountName
 		if err := r.Status().Update(ctx, record); err != nil {
 			return fmt.Errorf("recording run service account: %w", err)
 		}
@@ -3124,6 +3139,9 @@ func (r *AgentRunReconciler) ensureAgentServiceAccount(ctx context.Context, agen
 		agentRun.ResourceVersion = record.ResourceVersion
 	}
 	name := agentRunServiceAccountName(agentRun)
+	if isAgentServiceAccountName(name) {
+		return r.ensureAgentIdentityForRun(ctx, agentRun)
+	}
 	sa := &corev1.ServiceAccount{}
 	err := r.Get(ctx, client.ObjectKey{Name: name, Namespace: agentRun.Namespace}, sa)
 	if err == nil {
@@ -5600,8 +5618,14 @@ type resolvedSidecar struct {
 // resolveSkillSidecars looks up SkillPack CRDs for the AgentRun's active
 // skills and returns any that have a sidecar defined.
 func (r *AgentRunReconciler) resolveSkillSidecars(ctx context.Context, log logr.Logger, agentRun *sympoziumv1alpha1.AgentRun) []resolvedSidecar {
+	return r.resolveSidecarsForSkills(ctx, log, agentRun.Namespace, agentRun.Spec.Skills)
+}
+
+// resolveSidecarsForSkills resolves the sidecars of a skill list in a
+// namespace, for an AgentRun's skills or for an Agent's own.
+func (r *AgentRunReconciler) resolveSidecarsForSkills(ctx context.Context, log logr.Logger, namespace string, skills []sympoziumv1alpha1.SkillRef) []resolvedSidecar {
 	var sidecars []resolvedSidecar
-	for _, ref := range agentRun.Spec.Skills {
+	for _, ref := range skills {
 		if ref.SkillPackRef == "" {
 			continue
 		}
@@ -5615,7 +5639,7 @@ func (r *AgentRunReconciler) resolveSkillSidecars(ctx context.Context, log logr.
 
 		sp := &sympoziumv1alpha1.SkillPack{}
 		if err := r.Get(ctx, client.ObjectKey{
-			Namespace: agentRun.Namespace,
+			Namespace: namespace,
 			Name:      spName,
 		}, sp); err != nil {
 			// SkillPack not in agent namespace — try sympozium-system (default
@@ -5732,6 +5756,11 @@ func (r *AgentRunReconciler) mirrorSkillConfigMaps(ctx context.Context, log logr
 // ensureSkillRBAC creates Role/ClusterRole and bindings for skill sidecars.
 // Resources are labelled with the AgentRun name for cleanup.
 func (r *AgentRunReconciler) ensureSkillRBAC(ctx context.Context, log logr.Logger, agentRun *sympoziumv1alpha1.AgentRun, sidecars []resolvedSidecar) error {
+	if isAgentServiceAccountName(agentRunServiceAccountName(agentRun)) {
+		// The Agent's account carries the Agent's own skill RBAC, reconciled
+		// with the account itself; a run adds none of its own.
+		return nil
+	}
 	allowSecrets, err := r.skillSecretAccessAllowed(ctx, agentRun)
 	if err != nil {
 		return err
@@ -5911,11 +5940,17 @@ func (r *AgentRunReconciler) skillSecretAccessAllowed(ctx context.Context, agent
 		}
 		return false, err
 	}
+	return r.agentSkillSecretAccessAllowed(ctx, &agent)
+}
+
+// agentSkillSecretAccessAllowed reports whether the Agent's SympoziumPolicy
+// opts its skills into Secret access.
+func (r *AgentRunReconciler) agentSkillSecretAccessAllowed(ctx context.Context, agent *sympoziumv1alpha1.Agent) (bool, error) {
 	if agent.Spec.PolicyRef == "" {
 		return false, nil
 	}
 	var policy sympoziumv1alpha1.SympoziumPolicy
-	if err := r.Get(ctx, client.ObjectKey{Namespace: agentRun.Namespace, Name: agent.Spec.PolicyRef}, &policy); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: agent.Spec.PolicyRef}, &policy); err != nil {
 		if errors.IsNotFound(err) {
 			return false, nil
 		}
@@ -5950,6 +5985,9 @@ func validateHarnessIsolation(agentRun *sympoziumv1alpha1.AgentRun, sidecars []r
 func (r *AgentRunReconciler) ensureCanaryRBAC(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun) error {
 	if !agentRun.Spec.CanaryMode {
 		return nil
+	}
+	if isAgentServiceAccountName(agentRunServiceAccountName(agentRun)) {
+		return refuseIdentity("canaryMode cannot run as an Agent's shared ServiceAccount: its RBAC would reach every run of the Agent")
 	}
 
 	name := "sympozium-canary-" + agentRun.Name
@@ -5992,6 +6030,11 @@ func (r *AgentRunReconciler) ensureCanaryRBAC(ctx context.Context, agentRun *sym
 // requested permissions, preventing permission union across concurrent runs.
 func (r *AgentRunReconciler) ensureLifecycleRBAC(ctx context.Context, log logr.Logger, agentRun *sympoziumv1alpha1.AgentRun) error {
 	if agentRun.Spec.Lifecycle == nil || len(agentRun.Spec.Lifecycle.RBAC) == 0 {
+		return nil
+	}
+	if isAgentServiceAccountName(agentRunServiceAccountName(agentRun)) {
+		// Hook permissions the Agent declares are bound to its shared account
+		// with the account; run-only ones are refused before this point.
 		return nil
 	}
 

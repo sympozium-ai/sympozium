@@ -2961,6 +2961,37 @@ spec:
                     maxLength: 2048
                     type: string
                 type: object
+              identity:
+                description: |-
+                  Identity configures the Kubernetes identity AgentRun pods of this Agent
+                  run as. When omitted, every AgentRun gets its own ServiceAccount.
+                properties:
+                  serviceAccount:
+                    description: ServiceAccount selects the ServiceAccount AgentRun
+                      pods run as.
+                    properties:
+                      annotations:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          Annotations are set on the managed ServiceAccount, for example
+                          azure.workload.identity/client-id for AKS Workload Identity. They are
+                          applied after annotations copied from the namespace's sympozium-agent
+                          ServiceAccount, and win on conflict.
+                        type: object
+                      mode:
+                        default: PerRun
+                        description: Mode is PerRun (default) or PerAgent.
+                        enum:
+                        - PerRun
+                        - PerAgent
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: annotations apply only when mode is PerAgent
+                      rule: '!has(self.annotations) || (has(self.mode) && self.mode
+                        == ''PerAgent'')'
+                type: object
               imagePullSecrets:
                 description: ImagePullSecrets are secrets to use when pulling container
                   images.

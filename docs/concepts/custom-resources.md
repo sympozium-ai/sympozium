@@ -54,6 +54,7 @@ The core resource representing an agent identity. Each instance has:
 - A policy reference
 - Optional node selector and tolerations for placing agent pods on specific nodes (e.g. GPU nodes running Ollama)
 - An optional harness runtime (`spec.runtimeRef`) and execution defaults (`spec.execution`: backend, lifecycle, model connection, Celln tool selection)
+- An optional shared ServiceAccount for its runs (`spec.identity.serviceAccount.mode: PerAgent`), for cloud workload-identity federation. See [Agent Workload Identity](../guides/agent-workload-identity.md)
 
 ```yaml
 apiVersion: sympozium.ai/v1alpha1

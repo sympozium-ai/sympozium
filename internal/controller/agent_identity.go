@@ -1,0 +1,431 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	stderrors "errors"
+	"fmt"
+	"strings"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	sympoziumv1alpha1 "github.com/sympozium-ai/sympozium/api/v1alpha1"
+)
+
+// A PerAgent Agent (spec.identity.serviceAccount.mode) has its runs, and the
+// sub-agents they spawn, share one controller-managed ServiceAccount, so a
+// cloud federated credential can be created for a name that exists before any
+// run does.
+//
+// The account is owned by the Agent, never by a run, and its name has its own
+// prefixes. Per-run accounts use sympozium-run- and sympozium-trusted-run-, so
+// a run author cannot pick a run name that lands on an Agent's account. Like
+// per-run accounts, a restricted account (sympozium-agent-, covered by the
+// chart's Secret admission policy) is separate from a trusted one
+// (sympozium-trusted-agent-, for Agents whose policy allows skill Secret
+// access).
+//
+// RBAC for the account is the Agent's alone: its skills' sidecar RBAC and its
+// lifecycle RBAC, reconciled into Agent-owned Roles and bindings. Run-only
+// RBAC (the canary's, or lifecycle rules the Agent does not declare) is
+// refused at admission and again here, since a shared subject would otherwise
+// let one run's grants reach every other run.
+const (
+	agentRestrictedAccountPrefix = "sympozium-agent-"
+	agentTrustedAccountPrefix    = "sympozium-trusted-agent-"
+
+	labelAgentIdentity  = "sympozium.ai/agent-identity"
+	labelAgentNamespace = "sympozium.ai/agent-namespace"
+	// annotationAgentUID records which Agent a cluster-scoped object belongs to.
+	// Cluster-scoped objects cannot carry an owner reference to a namespaced
+	// Agent, so the Agent's deletion removes them explicitly.
+	annotationAgentUID = "sympozium.ai/agent-uid"
+)
+
+// identityRefusal is a failure no retry will fix: the run is failed with its
+// message rather than requeued.
+type identityRefusal struct{ msg string }
+
+func (e *identityRefusal) Error() string { return e.msg }
+
+func refuseIdentity(format string, args ...any) error {
+	return &identityRefusal{msg: fmt.Sprintf(format, args...)}
+}
+
+// failOnIdentityRefusal fails the run for a refusal and passes any other error
+// through for the caller to retry.
+func (r *AgentRunReconciler) failOnIdentityRefusal(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun, err error) error {
+	var refusal *identityRefusal
+	if stderrors.As(err, &refusal) {
+		return r.failRun(ctx, agentRun, refusal.Error())
+	}
+	return err
+}
+
+// boundedAccountName joins a prefix and a name, hashing the tail when the
+// result would exceed a DNS subdomain.
+func boundedAccountName(prefix, name string) string {
+	const maxDNSSubdomainLength = 253
+	full := prefix + name
+	if len(full) <= maxDNSSubdomainLength {
+		return full
+	}
+	sum := sha256.Sum256([]byte(name))
+	suffix := fmt.Sprintf("-%x", sum[:8])
+	return strings.TrimRight(full[:maxDNSSubdomainLength-len(suffix)], "-") + suffix
+}
+
+func agentServiceAccountName(agent *sympoziumv1alpha1.Agent, trusted bool) string {
+	if trusted {
+		return boundedAccountName(agentTrustedAccountPrefix, agent.Name)
+	}
+	return boundedAccountName(agentRestrictedAccountPrefix, agent.Name)
+}
+
+func isAgentServiceAccountName(name string) bool {
+	return strings.HasPrefix(name, agentRestrictedAccountPrefix) || strings.HasPrefix(name, agentTrustedAccountPrefix)
+}
+
+func isTrustedAgentServiceAccountName(name string) bool {
+	return strings.HasPrefix(name, agentTrustedAccountPrefix)
+}
+
+// agentRBACName names an Agent-owned RBAC object. The parts are joined for
+// readability and hashed for uniqueness, since joined names are ambiguous
+// (skill "a-b" of Agent "c" against skill "a" of Agent "b-c"). The leading
+// sympozium-agent- keeps them apart from the per-run objects, which are named
+// after run names a user chooses.
+func agentRBACName(kind string, parts ...string) string {
+	const maxNameLength = 253
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	suffix := "-" + hex.EncodeToString(sum[:5])
+	name := "sympozium-agent-" + kind + "-" + strings.Join(parts, "-")
+	if len(name)+len(suffix) > maxNameLength {
+		name = strings.TrimRight(name[:maxNameLength-len(suffix)], "-.")
+	}
+	return name + suffix
+}
+
+func agentRBACLabels(agent *sympoziumv1alpha1.Agent, extra map[string]string) map[string]string {
+	labels := map[string]string{
+		labelAgentIdentity:        agent.Name,
+		labelAgentNamespace:       agent.Namespace,
+		"sympozium.ai/managed-by": "sympozium",
+	}
+	for k, v := range extra {
+		labels[k] = v
+	}
+	return labels
+}
+
+func rbacPolicyRules(rules []sympoziumv1alpha1.RBACRule) []rbacv1.PolicyRule {
+	out := make([]rbacv1.PolicyRule, 0, len(rules))
+	for _, rule := range rules {
+		out = append(out, rbacv1.PolicyRule{APIGroups: rule.APIGroups, Resources: rule.Resources, Verbs: rule.Verbs})
+	}
+	return out
+}
+
+// ensureAgentIdentityForRun makes the run's recorded Agent account and the
+// Agent's RBAC exist. It refuses a run whose recorded account no longer matches
+// what its Agent selects now, so a policy change cannot leave a run holding the
+// other class's account.
+func (r *AgentRunReconciler) ensureAgentIdentityForRun(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun) error {
+	var agent sympoziumv1alpha1.Agent
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agentRun.Namespace, Name: agentRun.Spec.AgentRef}, &agent); err != nil {
+		if errors.IsNotFound(err) {
+			return refuseIdentity("Agent %q not found, so its ServiceAccount %q cannot be managed", agentRun.Spec.AgentRef, agentRun.Status.ServiceAccountName)
+		}
+		return fmt.Errorf("reading Agent %q: %w", agentRun.Spec.AgentRef, err)
+	}
+	if !agent.UsesPerAgentServiceAccount() {
+		return refuseIdentity("Agent %q no longer sets spec.identity.serviceAccount.mode to PerAgent, but run uses its ServiceAccount %q; recreate the run", agent.Name, agentRun.Status.ServiceAccountName)
+	}
+	if agentRun.Spec.CanaryMode {
+		return refuseIdentity("canaryMode cannot be used with Agent %q: its ServiceAccount mode is PerAgent, and the canary's RBAC is granted to a single run's identity", agent.Name)
+	}
+	trusted, err := r.agentSkillSecretAccessAllowed(ctx, &agent)
+	if err != nil {
+		return err
+	}
+	if want := agentServiceAccountName(&agent, trusted); want != agentRun.Status.ServiceAccountName {
+		return refuseIdentity("the SympoziumPolicy of Agent %q changed Secret access after run chose ServiceAccount %q (now %q); recreate the run", agent.Name, agentRun.Status.ServiceAccountName, want)
+	}
+	log := r.Log.WithValues("agent", agent.Name, "namespace", agent.Namespace)
+	if err := r.ensureSharedServiceAccount(ctx, &agent, trusted); err != nil {
+		return err
+	}
+	return r.reconcileAgentRBAC(ctx, log, &agent, trusted)
+}
+
+// ensureSharedServiceAccount creates or updates the Agent's account. It never
+// adopts: an account of that name the Agent does not own is refused, since the
+// name is predictable and anyone could have created one to hold a federated
+// identity or RBAC of their own.
+func (r *AgentRunReconciler) ensureSharedServiceAccount(ctx context.Context, agent *sympoziumv1alpha1.Agent, trusted bool) error {
+	annotations := map[string]string{}
+	template := &corev1.ServiceAccount{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: legacyAgentServiceAccountName}, template); err == nil {
+		for k, v := range template.Annotations {
+			annotations[k] = v
+		}
+	} else if !errors.IsNotFound(err) {
+		return fmt.Errorf("reading service account annotation template: %w", err)
+	}
+	for k, v := range agent.Spec.Identity.ServiceAccount.Annotations {
+		annotations[k] = v
+	}
+
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: agentServiceAccountName(agent, trusted), Namespace: agent.Namespace}}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, sa, func() error {
+		if sa.ResourceVersion != "" && !metav1.IsControlledBy(sa, agent) {
+			return refuseIdentity("ServiceAccount %q already exists and is not owned by Agent %q; refusing to adopt it. Delete or rename it", sa.Name, agent.Name)
+		}
+		sa.Annotations = annotations
+		sa.Labels = agentRBACLabels(agent, map[string]string{"app.kubernetes.io/managed-by": "sympozium-controller"})
+		automount := false
+		sa.AutomountServiceAccountToken = &automount
+		return controllerutil.SetControllerReference(agent, sa, r.Scheme)
+	})
+	if err != nil {
+		return fmt.Errorf("ensuring service account %q: %w", sa.Name, err)
+	}
+	return nil
+}
+
+// agentRBACKeep collects the names reconcileAgentRBAC wants to keep, so
+// anything else it manages for the Agent can be pruned.
+type agentRBACKeep struct {
+	roles, roleBindings, clusterRoles, clusterRoleBindings map[string]struct{}
+}
+
+func newAgentRBACKeep() *agentRBACKeep {
+	return &agentRBACKeep{
+		roles: map[string]struct{}{}, roleBindings: map[string]struct{}{},
+		clusterRoles: map[string]struct{}{}, clusterRoleBindings: map[string]struct{}{},
+	}
+}
+
+// reconcileAgentRBAC grants the Agent's account exactly the Agent's RBAC: the
+// sidecar RBAC of its skills, filtered by the same Secret-access rule as
+// per-run accounts, and its lifecycle RBAC. Objects for skills or rules the
+// Agent no longer declares are removed.
+func (r *AgentRunReconciler) reconcileAgentRBAC(ctx context.Context, log logr.Logger, agent *sympoziumv1alpha1.Agent, trusted bool) error {
+	subject := rbacv1.Subject{Kind: "ServiceAccount", Name: agentServiceAccountName(agent, trusted), Namespace: agent.Namespace}
+	keep := newAgentRBACKeep()
+
+	for _, sc := range r.resolveSidecarsForSkills(ctx, log, agent.Namespace, agent.Spec.Skills) {
+		rules, clusterRules := sc.sidecar.RBAC, sc.sidecar.ClusterRBAC
+		if !trusted {
+			var err error
+			if rules, err = withoutKeyAccess(rules); err != nil {
+				return refuseIdentity("skill %s: %v", sc.skillPackName, err)
+			}
+			if clusterRules, err = withoutKeyAccess(clusterRules); err != nil {
+				return refuseIdentity("skill %s: %v", sc.skillPackName, err)
+			}
+		}
+		labels := agentRBACLabels(agent, map[string]string{"sympozium.ai/skill": sc.skillPackName})
+		if len(rules) > 0 {
+			name := agentRBACName("skill", sc.skillPackName, agent.Name)
+			if err := r.reconcileAgentRole(ctx, agent, name, labels, rbacPolicyRules(rules), subject, keep); err != nil {
+				return err
+			}
+		}
+		if len(clusterRules) > 0 {
+			name := agentRBACName("cluster-skill", agent.Namespace, agent.Name, sc.skillPackName)
+			if err := r.reconcileAgentClusterRole(ctx, agent, name, labels, rbacPolicyRules(clusterRules), subject, keep); err != nil {
+				return err
+			}
+		}
+	}
+
+	if lifecycle := agent.Spec.Agents.Default.Lifecycle; lifecycle != nil && len(lifecycle.RBAC) > 0 {
+		labels := agentRBACLabels(agent, map[string]string{"sympozium.ai/component": "lifecycle"})
+		name := agentRBACName("lifecycle", agent.Name)
+		if err := r.reconcileAgentRole(ctx, agent, name, labels, rbacPolicyRules(lifecycle.RBAC), subject, keep); err != nil {
+			return err
+		}
+	}
+	return pruneAgentRBAC(ctx, r.Client, agent, keep)
+}
+
+func (r *AgentRunReconciler) reconcileAgentRole(ctx context.Context, agent *sympoziumv1alpha1.Agent, name string, labels map[string]string, rules []rbacv1.PolicyRule, subject rbacv1.Subject, keep *agentRBACKeep) error {
+	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+		if role.ResourceVersion != "" && !metav1.IsControlledBy(role, agent) {
+			return refuseIdentity("Role %q already exists and is not owned by Agent %q; refusing to adopt it", name, agent.Name)
+		}
+		role.Labels, role.Rules = labels, rules
+		return controllerutil.SetControllerReference(agent, role, r.Scheme)
+	}); err != nil {
+		return fmt.Errorf("reconciling Role %s: %w", name, err)
+	}
+	keep.roles[name] = struct{}{}
+
+	binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+		if binding.ResourceVersion != "" && !metav1.IsControlledBy(binding, agent) {
+			return refuseIdentity("RoleBinding %q already exists and is not owned by Agent %q; refusing to adopt it", name, agent.Name)
+		}
+		binding.Labels = labels
+		binding.RoleRef = rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: name}
+		binding.Subjects = []rbacv1.Subject{subject}
+		return controllerutil.SetControllerReference(agent, binding, r.Scheme)
+	}); err != nil {
+		return fmt.Errorf("reconciling RoleBinding %s: %w", name, err)
+	}
+	keep.roleBindings[name] = struct{}{}
+	return nil
+}
+
+func (r *AgentRunReconciler) reconcileAgentClusterRole(ctx context.Context, agent *sympoziumv1alpha1.Agent, name string, labels map[string]string, rules []rbacv1.PolicyRule, subject rbacv1.Subject, keep *agentRBACKeep) error {
+	owned := func(obj client.Object) error {
+		if obj.GetResourceVersion() != "" && obj.GetAnnotations()[annotationAgentUID] != string(agent.UID) {
+			return refuseIdentity("%T %q already exists and is not owned by Agent %q; refusing to adopt it", obj, name, agent.Name)
+		}
+		return nil
+	}
+	annotations := map[string]string{annotationAgentUID: string(agent.UID)}
+
+	role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+		if err := owned(role); err != nil {
+			return err
+		}
+		role.Labels, role.Annotations, role.Rules = labels, annotations, rules
+		return nil
+	}); err != nil {
+		return fmt.Errorf("reconciling ClusterRole %s: %w", name, err)
+	}
+	keep.clusterRoles[name] = struct{}{}
+
+	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+		if err := owned(binding); err != nil {
+			return err
+		}
+		binding.Labels, binding.Annotations = labels, annotations
+		binding.RoleRef = rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: name}
+		binding.Subjects = []rbacv1.Subject{subject}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("reconciling ClusterRoleBinding %s: %w", name, err)
+	}
+	keep.clusterRoleBindings[name] = struct{}{}
+	return nil
+}
+
+// pruneAgentRBAC deletes the RBAC objects managed for the Agent that keep does
+// not name. Only objects the Agent owns (by owner reference, or by recorded UID
+// for cluster-scoped ones) are touched.
+func pruneAgentRBAC(ctx context.Context, c client.Client, agent *sympoziumv1alpha1.Agent, keep *agentRBACKeep) error {
+	selector := client.MatchingLabels{labelAgentIdentity: agent.Name, labelAgentNamespace: agent.Namespace}
+	del := func(obj client.Object) error {
+		if err := c.Delete(ctx, obj); err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("deleting %T %s: %w", obj, obj.GetName(), err)
+		}
+		return nil
+	}
+
+	var roles rbacv1.RoleList
+	if err := c.List(ctx, &roles, client.InNamespace(agent.Namespace), selector); err != nil {
+		return err
+	}
+	for i := range roles.Items {
+		if _, ok := keep.roles[roles.Items[i].Name]; !ok && metav1.IsControlledBy(&roles.Items[i], agent) {
+			if err := del(&roles.Items[i]); err != nil {
+				return err
+			}
+		}
+	}
+	var bindings rbacv1.RoleBindingList
+	if err := c.List(ctx, &bindings, client.InNamespace(agent.Namespace), selector); err != nil {
+		return err
+	}
+	for i := range bindings.Items {
+		if _, ok := keep.roleBindings[bindings.Items[i].Name]; !ok && metav1.IsControlledBy(&bindings.Items[i], agent) {
+			if err := del(&bindings.Items[i]); err != nil {
+				return err
+			}
+		}
+	}
+	var clusterRoles rbacv1.ClusterRoleList
+	if err := c.List(ctx, &clusterRoles, selector); err != nil {
+		return err
+	}
+	for i := range clusterRoles.Items {
+		item := &clusterRoles.Items[i]
+		if _, ok := keep.clusterRoles[item.Name]; !ok && item.Annotations[annotationAgentUID] == string(agent.UID) {
+			if err := del(item); err != nil {
+				return err
+			}
+		}
+	}
+	var clusterBindings rbacv1.ClusterRoleBindingList
+	if err := c.List(ctx, &clusterBindings, selector); err != nil {
+		return err
+	}
+	for i := range clusterBindings.Items {
+		item := &clusterBindings.Items[i]
+		if _, ok := keep.clusterRoleBindings[item.Name]; !ok && item.Annotations[annotationAgentUID] == string(agent.UID) {
+			if err := del(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// cleanupAgentIdentity removes everything managed for the Agent's shared
+// identity: its RBAC, then its accounts. The Agent's deletion needs it for the
+// cluster-scoped objects, which garbage collection cannot reach, and an Agent
+// leaving PerAgent mode needs it so no account keeps its federated identity or
+// permissions.
+func cleanupAgentIdentity(ctx context.Context, c client.Client, agent *sympoziumv1alpha1.Agent) error {
+	if err := pruneAgentRBAC(ctx, c, agent, newAgentRBACKeep()); err != nil {
+		return err
+	}
+	for _, trusted := range []bool{false, true} {
+		sa := &corev1.ServiceAccount{}
+		err := c.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: agentServiceAccountName(agent, trusted)}, sa)
+		if errors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !metav1.IsControlledBy(sa, agent) {
+			continue
+		}
+		if err := c.Delete(ctx, sa); err != nil && !errors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// hasAgentIdentity reports whether the Agent still owns a shared account.
+func hasAgentIdentity(ctx context.Context, c client.Client, agent *sympoziumv1alpha1.Agent) (bool, error) {
+	for _, trusted := range []bool{false, true} {
+		sa := &corev1.ServiceAccount{}
+		err := c.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: agentServiceAccountName(agent, trusted)}, sa)
+		if errors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if metav1.IsControlledBy(sa, agent) {
+			return true, nil
+		}
+	}
+	return false, nil
+}

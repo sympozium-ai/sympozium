@@ -33,6 +33,9 @@ var protectedMountPaths = []string{"/agent-runner", "/etc", "/usr", "/lib", "/li
 // protected path, a hook reading a Secret, or a hook Role over Secrets, unless
 // the Agent declares exactly that item.
 func CheckRun(agent *api.Agent, run *api.AgentRun) error {
+	if err := checkPerAgentIdentity(agent, run); err != nil {
+		return err
+	}
 	for _, v := range run.Spec.Volumes {
 		if plainVolume(v) || slices.ContainsFunc(agent.Spec.Volumes, func(d corev1.Volume) bool { return apiequality.Semantic.DeepEqual(d, v) }) {
 			continue
@@ -78,6 +81,33 @@ func CheckRun(agent *api.Agent, run *api.AgentRun) error {
 			continue
 		}
 		return fmt.Errorf("lifecycle.rbac rule over %v: a run may not grant its hooks permissions its Agent does not declare; declare the rule on Agent %q", rule.Resources, agent.Name)
+	}
+	return nil
+}
+
+// checkPerAgentIdentity keeps a run from adding permissions to an Agent's
+// shared ServiceAccount. That account carries only the Agent's own RBAC, so
+// RBAC a run brings itself would otherwise reach every other run of the Agent,
+// or be silently dropped. The canary's fixed RBAC and lifecycle RBAC the Agent
+// does not declare are such run-only grants.
+func checkPerAgentIdentity(agent *api.Agent, run *api.AgentRun) error {
+	if !agent.UsesPerAgentServiceAccount() {
+		return nil
+	}
+	if run.Spec.CanaryMode {
+		return fmt.Errorf("canaryMode cannot be used with Agent %q: its spec.identity.serviceAccount.mode is PerAgent, and the canary's RBAC is granted to a single run's identity", agent.Name)
+	}
+	if run.Spec.Lifecycle == nil {
+		return nil
+	}
+	var declared []api.RBACRule
+	if agent.Spec.Agents.Default.Lifecycle != nil {
+		declared = agent.Spec.Agents.Default.Lifecycle.RBAC
+	}
+	for _, rule := range run.Spec.Lifecycle.RBAC {
+		if !slices.ContainsFunc(declared, func(d api.RBACRule) bool { return apiequality.Semantic.DeepEqual(d, rule) }) {
+			return fmt.Errorf("lifecycle.rbac rule over %v is run-level RBAC: Agent %q uses a PerAgent ServiceAccount, so hook permissions must be declared on the Agent", rule.Resources, agent.Name)
+		}
 	}
 	return nil
 }

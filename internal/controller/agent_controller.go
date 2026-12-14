@@ -69,6 +69,17 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 			if err := r.cleanupChannelDeployments(ctx, &instance); err != nil {
 				return ctrl.Result{}, err
 			}
+			// Cluster-scoped RBAC for the shared identity has no owner
+			// reference to garbage-collect it by.
+			owns, err := hasAgentIdentity(ctx, r.Client, &instance)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if owns {
+				if err := cleanupAgentIdentity(ctx, r.Client, &instance); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
 			if err := r.cleanupMemoryConfigMap(ctx, &instance); err != nil {
 				log.Error(err, "failed to cleanup memory ConfigMap")
 			}
@@ -100,6 +111,21 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// Capture status baseline before any status mutations so the merge patch
 	// includes every field we touch (channels, phase, active-agent count).
 	statusBase := instance.DeepCopy()
+
+	// An Agent that left PerAgent mode no longer owns a shared identity: drop
+	// the account and its RBAC so neither outlives the opt-in.
+	if !instance.UsesPerAgentServiceAccount() {
+		owns, err := hasAgentIdentity(ctx, r.Client, &instance)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if owns {
+			log.Info("Agent no longer uses a PerAgent ServiceAccount; removing its shared identity")
+			if err := cleanupAgentIdentity(ctx, r.Client, &instance); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
 
 	// Reconcile channel deployments
 	if err := r.reconcileChannels(ctx, &instance); err != nil {
