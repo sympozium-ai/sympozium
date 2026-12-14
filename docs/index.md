@@ -97,7 +97,7 @@ Every concept that traditional agent frameworks manage in application code, Symp
 | [llama-server](guides/llama-server.md) | llama.cpp server with full GPU control and node auto-discovery |
 | [Unsloth](guides/unsloth.md) | Fine-tuned models served via llama.cpp or vLLM |
 | [AWS Bedrock](guides/aws-bedrock.md) | Amazon Bedrock setup with Claude, Nova, and other foundation models |
-| [Agent Workload Identity](guides/agent-workload-identity.md) | A stable per-Agent ServiceAccount for cloud federation such as AKS Workload Identity |
+| [Agent Identity](guides/agent-identity.md) | A stable per-Agent ServiceAccount for workload identity (AKS), Vault Kubernetes auth and similar |
 
 ---
 

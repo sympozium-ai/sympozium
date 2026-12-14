@@ -1,12 +1,21 @@
-# Cloud Workload Identity for Agents
+# Agent Identity: a Stable ServiceAccount per Agent
 
-By default every AgentRun runs as its own ServiceAccount, `sympozium-run-<run>`, so
-its name changes with every run. Cloud workload-identity federation, such as AKS
-Workload Identity, trusts one exact subject, `system:serviceaccount:<namespace>:<name>`,
-so a federated credential cannot be created in advance for runs that don't exist yet.
+By default every AgentRun runs as its own ServiceAccount, `sympozium-run-<run>`, so its
+name changes with every run. Many systems decide who a workload is from the exact name of
+its ServiceAccount, `system:serviceaccount:<namespace>:<name>`. None of them can be set up
+in advance for runs that don't exist yet:
 
-An Agent can instead opt in to **one controller-managed ServiceAccount shared by
-all of its runs**.
+- Cloud workload-identity federation, such as AKS Workload Identity, trusts one exact
+  subject.
+- HashiCorp Vault's Kubernetes auth method binds a role to named ServiceAccounts
+  (`bound_service_account_names`).
+- Other ServiceAccount-keyed systems, such as a RoleBinding you manage outside Sympozium
+  or a service mesh identity, have the same need.
+
+An Agent can instead opt in to **one controller-managed ServiceAccount shared by all of
+its runs**. Cloud workload identity is one use of it. Anything that needs a stable
+Kubernetes identity for an Agent is another. Only the AKS path in this guide has been
+tested end to end.
 
 ## Enabling it
 
@@ -23,13 +32,15 @@ spec:
   identity:
     serviceAccount:
       mode: PerAgent          # default: PerRun
-      annotations:
+      annotations:            # optional, for systems that read them from the account
         azure.workload.identity/client-id: "<managed-identity-client-id>"
 ```
 
 `PerRun` stays the default, and `PerAgent` applies only to an Agent that sets it.
 `annotations` are allowed only with `PerAgent`. They are applied on top of any
 annotations on the namespace's `sympozium-agent` ServiceAccount, and win on conflict.
+Some systems read an annotation from the account, such as `azure.workload.identity/client-id`
+on AKS. Others, such as Vault's Kubernetes auth, need none.
 
 With `PerAgent`, the controller creates and owns a ServiceAccount named after the Agent:
 
@@ -54,8 +65,8 @@ rather than letting it switch accounts.
 
 The account is owned by the Agent, not by any run, so deleting a run leaves it, and the
 other runs, in place. It keeps `automountServiceAccountToken: false`: a workload that
-needs a token projects one explicitly, as below. If you stop using `PerAgent`, or delete
-the Agent, the account and its RBAC are removed.
+needs a token projects one explicitly, as described [below](#getting-a-token-into-a-skill).
+If you stop using `PerAgent`, or delete the Agent, the account and its RBAC are removed.
 
 The controller will not **adopt** an account of that name. If a ServiceAccount (or one
 of the Agent's RBAC objects) already exists and the Agent doesn't own it, the run fails
@@ -79,10 +90,42 @@ shares the account and would inherit it:
 
 - A child created by `spawn_subagents` is another run of the **same** Agent, so it uses
   the same shared account. That keeps a fan-out working: every child can use the same
-  federated identity.
+  identity.
 - A child created by `delegate_to_persona` runs as its **target** Agent, and uses that
-  Agent's identity. If the target is `PerRun`, it gets a per-run account with no federated
+  Agent's identity. If the target is `PerRun`, it gets a per-run account with no stable
   identity. It never receives the delegating Agent's account.
+
+## Getting a token into a skill
+
+A `PerAgent` account gives the pod a stable *name*. It does not, by itself, put a token
+anywhere a skill can read it. A skill that needs one declares it explicitly, in its own
+`sidecar.volumes` and `sidecar.volumeMounts`.
+
+Why it is explicit:
+
+- Sympozium pods set `automountServiceAccountToken: false`. The shared account has no
+  token in any container unless a volume projects one.
+- Webhooks that inject a token do so for pods carrying a particular label or annotation:
+  For example: AKS's workload identity webhook looks for `azure.workload.identity/use: "true"`, or Hashicorp Vault's Agent Injector for `vault.hashicorp.com/agent-inject`. Run pods have a fixed set of labels and no annotations, and an Agent cannot add its own, so these webhooks never act on them.
+- A projected `serviceAccountToken` volume is therefore the way to get a token with the
+  audience the other system expects.
+
+The volume is not tied to an Agent. The same SkillPack works for any `PerAgent` Agent,
+and the token's subject is whichever Agent's account runs the pod. Two skills on one
+Agent can declare the same volume. Admission only rejects a volume of the same name with a
+different source. Sub-agents of the Agent run the same skills, so they get the same volume.
+
+Keep the token in sidecars. `spec.volumes` on the Agent can also carry a projected volume,
+but the Agent's mounts go into the LLM-driven agent container, which should not hold it.
+
+Whether a skill needs a projected volume depends on who performs the login:
+
+| How the integration gets a token | Projected volume in the skill? | On Sympozium run pods |
+|----------------------------------|--------------------------------|-----------------------|
+| The skill logs in itself: `az`, `curl` or `vault` against Entra ID, Vault, AWS STS | **Yes**, with the audience the other system expects | Works. Tested for AKS |
+| A webhook keyed on a pod label or annotation: AKS workload identity webhook, Vault Agent Injector | Not applicable | **Not usable**: run pods cannot carry those labels or annotations |
+| A webhook keyed on the ServiceAccount: EKS IRSA or Pod Identity | Possibly none | Not tested with `automountServiceAccountToken: false` pods. Declare the volume yourself unless you have checked |
+| A CSI driver such as the Vault CSI provider through Secrets Store | **No**. The driver mints its own short-lived token for the pod's account | Declare the CSI volume instead. Not tested |
 
 ## Example: AKS Workload Identity
 
@@ -149,35 +192,71 @@ token through a user-assigned managed identity.
             readOnly: true
     ```
 
-    Add the skill to the Agent's `spec.skills`. Inside the sidecar, sign in with the
-    federated token and request a token for Azure DevOps (resource
-    `499b84ac-1321-427f-aa17-267ca6975798`):
+    Add the skill to the Agent's `spec.skills`. Inside the sidecar, the skill signs in with
+    `az login --federated-token`, using the projected token, and then requests an access
+    token for Azure DevOps.
 
-    ```bash
-    az login --service-principal -u "$AZURE_CLIENT_ID" -t "$AZURE_TENANT_ID" \
-      --federated-token "$(cat "$AZURE_FEDERATED_TOKEN_FILE")" --allow-no-subscriptions
-    az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798
-    ```
+## Example: Vault Kubernetes auth
 
-    `--allow-no-subscriptions` is needed when the managed identity has no Azure role
-    assignment, as is usual for an identity used only for Azure DevOps.
+!!! note
+    This example follows Vault's Kubernetes auth documentation. It has not been run against
+    a live Vault.
+
+A skill sidecar logs in to Vault with a token for the shared account. Bind a Vault role to
+the Agent's account name and namespace, and to the audience the sidecar's token will carry:
+
+```bash
+vault write auth/kubernetes/role/docs-updater \
+  bound_service_account_names=sympozium-agent-docs-updater \
+  bound_service_account_namespaces=sympozium \
+  audience=vault \
+  policies=docs-updater \
+  ttl=15m
+```
+
+Set the Agent to `PerAgent` (no annotations are needed), and have the skill sidecar project
+a token with that audience:
+
+```yaml
+sidecar:
+  image: <image with the vault CLI or curl>
+  env:
+    - name: VAULT_ADDR
+      value: https://vault.example.com:8200
+  volumes:
+    - name: vault-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: vault
+              expirationSeconds: 600
+              path: token
+  volumeMounts:
+    - name: vault-token
+      mountPath: /var/run/secrets/vault
+      readOnly: true
+```
+
+Inside the sidecar, `vault write auth/kubernetes/login role=docs-updater
+jwt=@/var/run/secrets/vault/token` returns a Vault token. Because every run of the Agent,
+and every sub-agent, uses the same account, one role covers all of them.
 
 ## Security considerations
 
 !!! warning "Who can assume the identity"
-    The account name is predictable, and its federated credential trusts that name, not
-    any particular run. **Anyone who can create an Agent in the namespace can assume the
-    federated cloud identity.** They only need to create an Agent with the federated
-    name, for example before the intended Agent exists or after it is deleted, and set
-    it to `PerAgent`. Anyone who can create an AgentRun for the Agent can also run as its
-    account. Treat permission to create Agents and AgentRuns in the namespace as
-    permission to use every federated identity configured there, and scope the managed
-    identity's cloud permissions to what the Agent needs.
+    The account name is predictable, and whatever is bound to it, whether a federated cloud
+    credential or a Vault role, trusts that name, not any particular run. **Anyone who can
+    create an Agent in the namespace can assume that identity.** They only need to create
+    an Agent with the bound name, for example before the intended Agent exists or after it
+    is deleted, and set it to `PerAgent`. Anyone who can create an AgentRun for the Agent
+    can also run as its account. Treat permission to create Agents and AgentRuns in the
+    namespace as permission to use every identity bound to an Agent's account there, and
+    scope what that identity may do, in the cloud or in Vault, to what the Agent needs.
 
 !!! warning "Concurrent runs share one identity"
     Every run of the Agent holds the same Kubernetes identity at the same time. Every
     sub-agent spawned by a `PerAgent` Agent holds it too, so the number of pods that
-    carry the cloud credential scales with the fan-out. Use `PerAgent` only for an Agent
+    carry the credential scales with the fan-out. Use `PerAgent` only for an Agent
     whose runs you are content to give the same permissions, and keep the default
     (`PerRun`) otherwise.
 

@@ -21,8 +21,8 @@ import (
 
 // A PerAgent Agent (spec.identity.serviceAccount.mode) has its runs, and the
 // sub-agents they spawn, share one controller-managed ServiceAccount, so a
-// cloud federated credential can be created for a name that exists before any
-// run does.
+// system that trusts a ServiceAccount by name (cloud workload identity, a Vault
+// Kubernetes auth role) can be set up for a name that exists before any run does.
 //
 // The account is owned by the Agent, never by a run, and its name has its own
 // prefixes. Per-run accounts use sympozium-run- and sympozium-trusted-run-, so

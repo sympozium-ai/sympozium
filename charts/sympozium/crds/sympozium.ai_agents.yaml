@@ -2974,10 +2974,10 @@ spec:
                         additionalProperties:
                           type: string
                         description: |-
-                          Annotations are set on the managed ServiceAccount, for example
-                          azure.workload.identity/client-id for AKS Workload Identity. They are
-                          applied after annotations copied from the namespace's sympozium-agent
-                          ServiceAccount, and win on conflict.
+                          Annotations are set on the managed ServiceAccount, for systems that read
+                          them from the account, for example azure.workload.identity/client-id for
+                          AKS Workload Identity. They are applied after annotations copied from the
+                          namespace's sympozium-agent ServiceAccount, and win on conflict.
                         type: object
                       mode:
                         default: PerRun

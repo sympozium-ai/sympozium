@@ -132,10 +132,12 @@ type AgentIdentitySpec struct {
 //
 // With PerAgent, the controller creates and owns one ServiceAccount per Agent
 // (separately for restricted and trusted Secret access) whose name is
-// predictable, so a cloud federated credential can be created for it before
-// any run exists. Concurrent runs of the Agent share that one identity, and
-// anyone able to create an Agent or an AgentRun for the Agent in the namespace
-// can assume it.
+// predictable, so a system that trusts a ServiceAccount by name (a cloud
+// workload-identity federation, a Vault Kubernetes auth role) can be set up for
+// it before any run exists. Concurrent runs of the Agent share that one
+// identity, and anyone able to create an Agent or an AgentRun for the Agent in
+// the namespace can assume it. The account does not automount a token: a skill
+// that needs one declares a projected serviceAccountToken volume itself.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.annotations) || (has(self.mode) && self.mode == 'PerAgent')",message="annotations apply only when mode is PerAgent"
 type AgentServiceAccountSpec struct {
@@ -145,10 +147,10 @@ type AgentServiceAccountSpec struct {
 	// +optional
 	Mode string `json:"mode,omitempty"`
 
-	// Annotations are set on the managed ServiceAccount, for example
-	// azure.workload.identity/client-id for AKS Workload Identity. They are
-	// applied after annotations copied from the namespace's sympozium-agent
-	// ServiceAccount, and win on conflict.
+	// Annotations are set on the managed ServiceAccount, for systems that read
+	// them from the account, for example azure.workload.identity/client-id for
+	// AKS Workload Identity. They are applied after annotations copied from the
+	// namespace's sympozium-agent ServiceAccount, and win on conflict.
 	// +optional
 	Annotations map[string]string `json:"annotations,omitempty"`
 }

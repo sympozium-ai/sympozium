@@ -108,7 +108,7 @@ copies workload-identity annotations from `sympozium-agent` when it creates that
 identity, while the IAM trust policy above limits federation to run accounts in
 this namespace. The base account is an annotation template and is not selected
 by AgentRun pods. To give an Agent's runs one stable ServiceAccount instead, see
-[Agent Workload Identity](agent-workload-identity.md).
+[Agent Identity](agent-identity.md).
 
 ### Option C: EC2 Instance Profile / EKS Node Role
 
