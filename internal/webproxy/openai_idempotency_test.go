@@ -101,8 +101,11 @@ func TestFindRecentWebRunIgnoresTerminalRuns(t *testing.T) {
 	failed := succeeded.DeepCopy()
 	failed.Name = "failed"
 	failed.Status.Phase = sympoziumv1alpha1.AgentRunPhaseFailed
+	skipped := succeeded.DeepCopy()
+	skipped.Name = "skipped"
+	skipped.Status.Phase = sympoziumv1alpha1.AgentRunPhaseSkipped
 
-	proxy := &Proxy{k8s: fake.NewClientBuilder().WithScheme(scheme).WithObjects(succeeded, failed).Build(), log: testr.New(t)}
+	proxy := &Proxy{k8s: fake.NewClientBuilder().WithScheme(scheme).WithObjects(succeeded, failed, skipped).Build(), log: testr.New(t)}
 	got, err := proxy.findRecentWebRun(context.Background(), "sympozium-system", "alfy", hash, 15*time.Minute)
 	if err != nil {
 		t.Fatal(err)
