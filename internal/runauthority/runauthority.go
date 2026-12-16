@@ -88,14 +88,27 @@ func CheckRun(agent *api.Agent, run *api.AgentRun) error {
 // checkPerAgentIdentity keeps a run from adding permissions to an Agent's
 // shared ServiceAccount. That account carries only the Agent's own RBAC, so
 // RBAC a run brings itself would otherwise reach every other run of the Agent,
-// or be silently dropped. The canary's fixed RBAC and lifecycle RBAC the Agent
-// does not declare are such run-only grants.
+// or be silently dropped. The canary's fixed RBAC, lifecycle RBAC the Agent
+// does not declare and a SkillPack the Agent does not list are such run-only
+// grants. The SkillPack's sidecar would also run as the Agent's account, and
+// with it hold whatever outside identity that account is trusted for.
+//
+// A run may list fewer SkillPacks than its Agent: schedule, delegation and
+// web-endpoint runs do.
 func checkPerAgentIdentity(agent *api.Agent, run *api.AgentRun) error {
 	if !agent.UsesPerAgentServiceAccount() {
 		return nil
 	}
 	if run.Spec.CanaryMode {
 		return fmt.Errorf("canaryMode cannot be used with Agent %q: its spec.identity.serviceAccount.mode is PerAgent, and the canary's RBAC is granted to a single run's identity", agent.Name)
+	}
+	for _, skill := range run.Spec.Skills {
+		if skill.SkillPackRef == "" {
+			continue
+		}
+		if !slices.ContainsFunc(agent.Spec.Skills, func(d api.SkillRef) bool { return skillPackName(d.SkillPackRef) == skillPackName(skill.SkillPackRef) }) {
+			return fmt.Errorf("skills: SkillPack %q is not in Agent %q spec.skills: the Agent uses a PerAgent ServiceAccount, which carries only the RBAC of the Agent's own SkillPacks; add the SkillPack to the Agent", skill.SkillPackRef, agent.Name)
+		}
 	}
 	if run.Spec.Lifecycle == nil {
 		return nil
@@ -110,6 +123,12 @@ func checkPerAgentIdentity(agent *api.Agent, run *api.AgentRun) error {
 		}
 	}
 	return nil
+}
+
+// skillPackName is the SkillPack a reference resolves to: a reference may name
+// the SkillPack or the "skillpack-" ConfigMap its controller produces.
+func skillPackName(ref string) string {
+	return strings.TrimPrefix(ref, "skillpack-")
 }
 
 func plainVolume(v corev1.Volume) bool {

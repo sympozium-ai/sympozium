@@ -1099,7 +1099,8 @@ func (mv *ModelValidator) validateModelSource(model *sympoziumv1alpha1.Model) er
 }
 
 // securityFieldsUnchanged reports whether an UPDATE leaves the fields the
-// model-key and pod-authority rules judge exactly as they were.
+// model-key, pod-authority and shared-identity rules judge exactly as they
+// were.
 func securityFieldsUnchanged(decoder admission.Decoder, req admission.Request, run *sympoziumv1alpha1.AgentRun) bool {
 	if req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 || decoder == nil {
 		return false
@@ -1113,7 +1114,9 @@ func securityFieldsUnchanged(decoder admission.Decoder, req admission.Request, r
 		apiequality.Semantic.DeepEqual(old.Spec.Env, run.Spec.Env) &&
 		apiequality.Semantic.DeepEqual(old.Spec.Volumes, run.Spec.Volumes) &&
 		apiequality.Semantic.DeepEqual(old.Spec.VolumeMounts, run.Spec.VolumeMounts) &&
-		apiequality.Semantic.DeepEqual(old.Spec.Lifecycle, run.Spec.Lifecycle)
+		apiequality.Semantic.DeepEqual(old.Spec.Lifecycle, run.Spec.Lifecycle) &&
+		old.Spec.CanaryMode == run.Spec.CanaryMode &&
+		apiequality.Semantic.DeepEqual(old.Spec.Skills, run.Spec.Skills)
 }
 
 // modelKeyMediated reports whether the controller will keep this run's model

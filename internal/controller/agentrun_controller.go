@@ -2500,7 +2500,7 @@ func (r *AgentRunReconciler) reconcilePendingServer(ctx context.Context, log log
 
 	// Ensure this server-mode run has the same isolated identity as task runs.
 	if err := r.ensureAgentServiceAccount(ctx, agentRun); err != nil {
-		return ctrl.Result{}, fmt.Errorf("ensuring agent service account: %w", err)
+		return ctrl.Result{}, r.failOnIdentityRefusal(ctx, agentRun, fmt.Errorf("ensuring agent service account: %w", err))
 	}
 
 	// Create RBAC for sidecars — fatal if it fails (see reconcilePending for details).
@@ -5618,12 +5618,12 @@ type resolvedSidecar struct {
 // resolveSkillSidecars looks up SkillPack CRDs for the AgentRun's active
 // skills and returns any that have a sidecar defined.
 func (r *AgentRunReconciler) resolveSkillSidecars(ctx context.Context, log logr.Logger, agentRun *sympoziumv1alpha1.AgentRun) []resolvedSidecar {
-	return r.resolveSidecarsForSkills(ctx, log, agentRun.Namespace, agentRun.Spec.Skills)
+	return resolveSidecarsForSkills(ctx, r.Client, log, agentRun.Namespace, agentRun.Spec.Skills)
 }
 
 // resolveSidecarsForSkills resolves the sidecars of a skill list in a
 // namespace, for an AgentRun's skills or for an Agent's own.
-func (r *AgentRunReconciler) resolveSidecarsForSkills(ctx context.Context, log logr.Logger, namespace string, skills []sympoziumv1alpha1.SkillRef) []resolvedSidecar {
+func resolveSidecarsForSkills(ctx context.Context, r client.Reader, log logr.Logger, namespace string, skills []sympoziumv1alpha1.SkillRef) []resolvedSidecar {
 	var sidecars []resolvedSidecar
 	for _, ref := range skills {
 		if ref.SkillPackRef == "" {
@@ -5946,6 +5946,10 @@ func (r *AgentRunReconciler) skillSecretAccessAllowed(ctx context.Context, agent
 // agentSkillSecretAccessAllowed reports whether the Agent's SympoziumPolicy
 // opts its skills into Secret access.
 func (r *AgentRunReconciler) agentSkillSecretAccessAllowed(ctx context.Context, agent *sympoziumv1alpha1.Agent) (bool, error) {
+	return agentAllowsSkillSecretAccess(ctx, r.Client, agent)
+}
+
+func agentAllowsSkillSecretAccess(ctx context.Context, r client.Reader, agent *sympoziumv1alpha1.Agent) (bool, error) {
 	if agent.Spec.PolicyRef == "" {
 		return false, nil
 	}

@@ -42,7 +42,8 @@ annotations on the namespace's `sympozium-agent` ServiceAccount, and win on conf
 Some systems read an annotation from the account, such as `azure.workload.identity/client-id`
 on AKS. Others, such as Vault's Kubernetes auth, need none.
 
-With `PerAgent`, the controller creates and owns a ServiceAccount named after the Agent:
+With `PerAgent`, the controller creates and owns a ServiceAccount named after the Agent.
+It exists as soon as the Agent does, before any run:
 
 | Account | Used when |
 |---------|-----------|
@@ -56,12 +57,22 @@ affect a Secret that Kubernetes injects into a sidecar, such as an `env` entry w
 `allowSecretAccess` if a skill calls the Kubernetes API itself to read Secrets. Workload
 identity does not need it.
 
-The two accounts are never shared, so a policy change cannot give the restricted account
-the trusted account's permissions. The restricted account is covered by the same admission
-policy as `sympozium-run-*` accounts, which stops it creating workloads that mount or
-read Secrets. A run records the account it uses in `status.serviceAccountName`. If the
-Agent's policy changes while a run is still starting, the run fails and you recreate it,
-rather than letting it switch accounts.
+The two accounts never share a Role or a binding, so a policy change cannot give the
+restricted account the trusted account's permissions. The restricted account is covered by
+the same admission policy as `sympozium-run-*` accounts, which stops it creating workloads
+that mount or read Secrets. A run records the account it uses in `status.serviceAccountName`.
+
+When the Agent's policy changes `allowSecretAccess`, the Agent moves to the other account:
+
+- The controller creates the other account with the Agent's permissions, and removes the
+  Roles and bindings of the account the Agent left. New runs use the other account.
+- A run that is still starting fails, and you recreate it, rather than letting it switch
+  accounts.
+- A run that is already running keeps its pod and its account, which now has no Kubernetes
+  permissions. The account is deleted once no unfinished run uses it. A server-mode run
+  does not finish: delete it, and the controller creates a new one on the other account.
+- A system that trusts the account by name, such as a federated credential or a Vault
+  role, is bound to one of the two names. Bind the other name before you change the policy.
 
 The account is owned by the Agent, not by any run, so deleting a run leaves it, and the
 other runs, in place. It keeps `automountServiceAccountToken: false`: a workload that
@@ -78,13 +89,18 @@ The shared account holds the Agent's own permissions and nothing else: the sidec
 of the skills in the Agent's `spec.skills` (with the same removal of `secrets`,
 `pods/exec` and `pods/attach` unless Secret access is allowed), and the Agent's
 `spec.agents.default.lifecycle.rbac`. They are reconciled into Roles and bindings owned
-by the Agent, and updated when the Agent changes.
+by the Agent. The controller updates them as soon as the Agent, its SympoziumPolicy or one
+of its SkillPacks changes, without waiting for a run: removing a skill, or turning off
+`allowSecretAccess`, takes the permission from the account straight away.
 
-RBAC that a single run would bring is refused at admission, because every concurrent run
-shares the account and would inherit it:
+What a single run would bring is refused at admission, when the run is created and when
+it is updated, because every concurrent run shares the account:
 
 - `canaryMode` runs of a `PerAgent` Agent.
 - `lifecycle.rbac` on an AgentRun that the Agent does not declare.
+- A SkillPack in an AgentRun's `spec.skills` that is not in the Agent's `spec.skills`. Its
+  sidecar would run as the Agent's account without the SkillPack's RBAC. A run may use
+  fewer of the Agent's SkillPacks, but no others.
 
 ## Sub-agents and delegation
 

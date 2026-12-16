@@ -13,6 +13,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -34,9 +35,15 @@ import (
 //
 // RBAC for the account is the Agent's alone: its skills' sidecar RBAC and its
 // lifecycle RBAC, reconciled into Agent-owned Roles and bindings. Run-only
-// RBAC (the canary's, or lifecycle rules the Agent does not declare) is
-// refused at admission and again here, since a shared subject would otherwise
-// let one run's grants reach every other run.
+// RBAC (the canary's, lifecycle rules the Agent does not declare, or a
+// SkillPack the Agent does not list) is refused at admission and again by the
+// controller, since a shared subject would otherwise let one run's grants
+// reach every other run.
+//
+// The Agent controller reconciles the account and its RBAC whenever the Agent,
+// its policy or one of its SkillPacks changes, so the account loses a grant
+// when the Agent does. The AgentRun controller reconciles them again before a
+// run's pod starts, so a run never starts ahead of the Agent controller.
 const (
 	agentRestrictedAccountPrefix = "sympozium-agent-"
 	agentTrustedAccountPrefix    = "sympozium-trusted-agent-"
@@ -97,16 +104,28 @@ func isTrustedAgentServiceAccountName(name string) bool {
 	return strings.HasPrefix(name, agentTrustedAccountPrefix)
 }
 
+// agentRBACPrefix is the name prefix of every RBAC object of one trust class.
+// It is the class's account prefix, so neither is a prefix of the other.
+func agentRBACPrefix(trusted bool) string {
+	if trusted {
+		return agentTrustedAccountPrefix
+	}
+	return agentRestrictedAccountPrefix
+}
+
 // agentRBACName names an Agent-owned RBAC object. The parts are joined for
 // readability and hashed for uniqueness, since joined names are ambiguous
-// (skill "a-b" of Agent "c" against skill "a" of Agent "b-c"). The leading
-// sympozium-agent- keeps them apart from the per-run objects, which are named
-// after run names a user chooses.
-func agentRBACName(kind string, parts ...string) string {
+// (skill "a-b" of Agent "c" against skill "a" of Agent "b-c"). The prefix
+// keeps them apart from the per-run objects, which are named after run names a
+// user chooses, and it carries the trust class: the restricted and the trusted
+// account never share a Role or binding, so a policy change builds the other
+// class's objects beside the old ones instead of rewriting a Role the old
+// account is still bound to.
+func agentRBACName(trusted bool, kind string, parts ...string) string {
 	const maxNameLength = 253
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	suffix := "-" + hex.EncodeToString(sum[:5])
-	name := "sympozium-agent-" + kind + "-" + strings.Join(parts, "-")
+	name := agentRBACPrefix(trusted) + kind + "-" + strings.Join(parts, "-")
 	if len(name)+len(suffix) > maxNameLength {
 		name = strings.TrimRight(name[:maxNameLength-len(suffix)], "-.")
 	}
@@ -158,21 +177,53 @@ func (r *AgentRunReconciler) ensureAgentIdentityForRun(ctx context.Context, agen
 	if want := agentServiceAccountName(&agent, trusted); want != agentRun.Status.ServiceAccountName {
 		return refuseIdentity("the SympoziumPolicy of Agent %q changed Secret access after run chose ServiceAccount %q (now %q); recreate the run", agent.Name, agentRun.Status.ServiceAccountName, want)
 	}
-	log := r.Log.WithValues("agent", agent.Name, "namespace", agent.Namespace)
-	if err := r.ensureSharedServiceAccount(ctx, &agent, trusted); err != nil {
-		return err
-	}
-	return r.reconcileAgentRBAC(ctx, log, &agent, trusted)
+	return r.agentIdentity().reconcile(ctx, &agent, trusted)
 }
 
-// ensureSharedServiceAccount creates or updates the Agent's account. It never
+// agentIdentity reconciles an Agent's shared account and its RBAC, for the
+// Agent controller and the AgentRun controller alike.
+type agentIdentity struct {
+	client.Client
+	scheme *runtime.Scheme
+	log    logr.Logger
+}
+
+func (r *AgentRunReconciler) agentIdentity() agentIdentity {
+	return agentIdentity{Client: r.Client, scheme: r.Scheme, log: r.Log}
+}
+
+func (r *AgentReconciler) agentIdentity() agentIdentity {
+	return agentIdentity{Client: r.Client, scheme: r.Scheme, log: r.Log}
+}
+
+// reconcile brings the Agent's shared identity in line with the Agent as it is
+// now: the account of its current trust class holding exactly the Agent's RBAC,
+// and nothing left for the class it is not in.
+//
+// The other class is stripped first, so that nothing failing afterwards (an
+// account name someone else holds, a skill rule the restricted class refuses)
+// leaves it with a grant the Agent's policy has withdrawn.
+func (i agentIdentity) reconcile(ctx context.Context, agent *sympoziumv1alpha1.Agent, trusted bool) error {
+	if err := pruneAgentRBAC(ctx, i.Client, agent, &agentRBACKeep{prefix: agentRBACPrefix(trusted)}); err != nil {
+		return err
+	}
+	if err := i.ensureServiceAccount(ctx, agent, trusted); err != nil {
+		return err
+	}
+	if err := i.reconcileRBAC(ctx, agent, trusted); err != nil {
+		return err
+	}
+	return i.retireServiceAccount(ctx, agent, !trusted)
+}
+
+// ensureServiceAccount creates or updates the Agent's account. It never
 // adopts: an account of that name the Agent does not own is refused, since the
 // name is predictable and anyone could have created one to hold a federated
 // identity or RBAC of their own.
-func (r *AgentRunReconciler) ensureSharedServiceAccount(ctx context.Context, agent *sympoziumv1alpha1.Agent, trusted bool) error {
+func (i agentIdentity) ensureServiceAccount(ctx context.Context, agent *sympoziumv1alpha1.Agent, trusted bool) error {
 	annotations := map[string]string{}
 	template := &corev1.ServiceAccount{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: legacyAgentServiceAccountName}, template); err == nil {
+	if err := i.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: legacyAgentServiceAccountName}, template); err == nil {
 		for k, v := range template.Annotations {
 			annotations[k] = v
 		}
@@ -184,7 +235,7 @@ func (r *AgentRunReconciler) ensureSharedServiceAccount(ctx context.Context, age
 	}
 
 	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: agentServiceAccountName(agent, trusted), Namespace: agent.Namespace}}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, sa, func() error {
+	_, err := controllerutil.CreateOrUpdate(ctx, i.Client, sa, func() error {
 		if sa.ResourceVersion != "" && !metav1.IsControlledBy(sa, agent) {
 			return refuseIdentity("ServiceAccount %q already exists and is not owned by Agent %q; refusing to adopt it. Delete or rename it", sa.Name, agent.Name)
 		}
@@ -192,7 +243,7 @@ func (r *AgentRunReconciler) ensureSharedServiceAccount(ctx context.Context, age
 		sa.Labels = agentRBACLabels(agent, map[string]string{"app.kubernetes.io/managed-by": "sympozium-controller"})
 		automount := false
 		sa.AutomountServiceAccountToken = &automount
-		return controllerutil.SetControllerReference(agent, sa, r.Scheme)
+		return controllerutil.SetControllerReference(agent, sa, i.scheme)
 	})
 	if err != nil {
 		return fmt.Errorf("ensuring service account %q: %w", sa.Name, err)
@@ -200,10 +251,45 @@ func (r *AgentRunReconciler) ensureSharedServiceAccount(ctx context.Context, age
 	return nil
 }
 
-// agentRBACKeep collects the names reconcileAgentRBAC wants to keep, so
-// anything else it manages for the Agent can be pruned.
+// retireServiceAccount removes the account of the trust class the Agent has
+// left, once no unfinished run still runs as it. Its RBAC is already gone. The
+// account itself waits for those runs, because a pod whose account is deleted
+// can no longer refresh its projected tokens; it is removed on a later
+// reconcile, after they finish.
+func (i agentIdentity) retireServiceAccount(ctx context.Context, agent *sympoziumv1alpha1.Agent, trusted bool) error {
+	sa := &corev1.ServiceAccount{}
+	if err := i.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: agentServiceAccountName(agent, trusted)}, sa); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(sa, agent) {
+		return nil
+	}
+	var runs sympoziumv1alpha1.AgentRunList
+	if err := i.List(ctx, &runs, client.InNamespace(agent.Namespace)); err != nil {
+		return err
+	}
+	for n := range runs.Items {
+		if runs.Items[n].Status.ServiceAccountName == sa.Name && !runs.Items[n].Status.Phase.IsTerminal() {
+			return nil
+		}
+	}
+	i.log.Info("Removing the ServiceAccount of the trust class the Agent left", "agent", agent.Name, "namespace", agent.Namespace, "serviceAccount", sa.Name)
+	return client.IgnoreNotFound(i.Delete(ctx, sa))
+}
+
+// agentRBACKeep says which of the Agent's RBAC objects a prune leaves: the
+// names reconcileRBAC collected, or every object of one trust class (prefix).
 type agentRBACKeep struct {
+	prefix                                                 string
 	roles, roleBindings, clusterRoles, clusterRoleBindings map[string]struct{}
+}
+
+func (k *agentRBACKeep) has(names map[string]struct{}, name string) bool {
+	if k.prefix != "" && strings.HasPrefix(name, k.prefix) {
+		return true
+	}
+	_, ok := names[name]
+	return ok
 }
 
 func newAgentRBACKeep() *agentRBACKeep {
@@ -213,15 +299,16 @@ func newAgentRBACKeep() *agentRBACKeep {
 	}
 }
 
-// reconcileAgentRBAC grants the Agent's account exactly the Agent's RBAC: the
+// reconcileRBAC grants the Agent's account exactly the Agent's RBAC: the
 // sidecar RBAC of its skills, filtered by the same Secret-access rule as
 // per-run accounts, and its lifecycle RBAC. Objects for skills or rules the
 // Agent no longer declares are removed.
-func (r *AgentRunReconciler) reconcileAgentRBAC(ctx context.Context, log logr.Logger, agent *sympoziumv1alpha1.Agent, trusted bool) error {
+func (i agentIdentity) reconcileRBAC(ctx context.Context, agent *sympoziumv1alpha1.Agent, trusted bool) error {
 	subject := rbacv1.Subject{Kind: "ServiceAccount", Name: agentServiceAccountName(agent, trusted), Namespace: agent.Namespace}
 	keep := newAgentRBACKeep()
+	log := i.log.WithValues("agent", agent.Name, "namespace", agent.Namespace)
 
-	for _, sc := range r.resolveSidecarsForSkills(ctx, log, agent.Namespace, agent.Spec.Skills) {
+	for _, sc := range resolveSidecarsForSkills(ctx, i.Client, log, agent.Namespace, agent.Spec.Skills) {
 		rules, clusterRules := sc.sidecar.RBAC, sc.sidecar.ClusterRBAC
 		if !trusted {
 			var err error
@@ -234,14 +321,14 @@ func (r *AgentRunReconciler) reconcileAgentRBAC(ctx context.Context, log logr.Lo
 		}
 		labels := agentRBACLabels(agent, map[string]string{"sympozium.ai/skill": sc.skillPackName})
 		if len(rules) > 0 {
-			name := agentRBACName("skill", sc.skillPackName, agent.Name)
-			if err := r.reconcileAgentRole(ctx, agent, name, labels, rbacPolicyRules(rules), subject, keep); err != nil {
+			name := agentRBACName(trusted, "skill", sc.skillPackName, agent.Name)
+			if err := i.reconcileRole(ctx, agent, name, labels, rbacPolicyRules(rules), subject, keep); err != nil {
 				return err
 			}
 		}
 		if len(clusterRules) > 0 {
-			name := agentRBACName("cluster-skill", agent.Namespace, agent.Name, sc.skillPackName)
-			if err := r.reconcileAgentClusterRole(ctx, agent, name, labels, rbacPolicyRules(clusterRules), subject, keep); err != nil {
+			name := agentRBACName(trusted, "cluster-skill", agent.Namespace, agent.Name, sc.skillPackName)
+			if err := i.reconcileClusterRole(ctx, agent, name, labels, rbacPolicyRules(clusterRules), subject, keep); err != nil {
 				return err
 			}
 		}
@@ -249,36 +336,36 @@ func (r *AgentRunReconciler) reconcileAgentRBAC(ctx context.Context, log logr.Lo
 
 	if lifecycle := agent.Spec.Agents.Default.Lifecycle; lifecycle != nil && len(lifecycle.RBAC) > 0 {
 		labels := agentRBACLabels(agent, map[string]string{"sympozium.ai/component": "lifecycle"})
-		name := agentRBACName("lifecycle", agent.Name)
-		if err := r.reconcileAgentRole(ctx, agent, name, labels, rbacPolicyRules(lifecycle.RBAC), subject, keep); err != nil {
+		name := agentRBACName(trusted, "lifecycle", agent.Name)
+		if err := i.reconcileRole(ctx, agent, name, labels, rbacPolicyRules(lifecycle.RBAC), subject, keep); err != nil {
 			return err
 		}
 	}
-	return pruneAgentRBAC(ctx, r.Client, agent, keep)
+	return pruneAgentRBAC(ctx, i.Client, agent, keep)
 }
 
-func (r *AgentRunReconciler) reconcileAgentRole(ctx context.Context, agent *sympoziumv1alpha1.Agent, name string, labels map[string]string, rules []rbacv1.PolicyRule, subject rbacv1.Subject, keep *agentRBACKeep) error {
+func (i agentIdentity) reconcileRole(ctx context.Context, agent *sympoziumv1alpha1.Agent, name string, labels map[string]string, rules []rbacv1.PolicyRule, subject rbacv1.Subject, keep *agentRBACKeep) error {
 	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+	if _, err := controllerutil.CreateOrUpdate(ctx, i.Client, role, func() error {
 		if role.ResourceVersion != "" && !metav1.IsControlledBy(role, agent) {
 			return refuseIdentity("Role %q already exists and is not owned by Agent %q; refusing to adopt it", name, agent.Name)
 		}
 		role.Labels, role.Rules = labels, rules
-		return controllerutil.SetControllerReference(agent, role, r.Scheme)
+		return controllerutil.SetControllerReference(agent, role, i.scheme)
 	}); err != nil {
 		return fmt.Errorf("reconciling Role %s: %w", name, err)
 	}
 	keep.roles[name] = struct{}{}
 
 	binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+	if _, err := controllerutil.CreateOrUpdate(ctx, i.Client, binding, func() error {
 		if binding.ResourceVersion != "" && !metav1.IsControlledBy(binding, agent) {
 			return refuseIdentity("RoleBinding %q already exists and is not owned by Agent %q; refusing to adopt it", name, agent.Name)
 		}
 		binding.Labels = labels
 		binding.RoleRef = rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: name}
 		binding.Subjects = []rbacv1.Subject{subject}
-		return controllerutil.SetControllerReference(agent, binding, r.Scheme)
+		return controllerutil.SetControllerReference(agent, binding, i.scheme)
 	}); err != nil {
 		return fmt.Errorf("reconciling RoleBinding %s: %w", name, err)
 	}
@@ -286,7 +373,7 @@ func (r *AgentRunReconciler) reconcileAgentRole(ctx context.Context, agent *symp
 	return nil
 }
 
-func (r *AgentRunReconciler) reconcileAgentClusterRole(ctx context.Context, agent *sympoziumv1alpha1.Agent, name string, labels map[string]string, rules []rbacv1.PolicyRule, subject rbacv1.Subject, keep *agentRBACKeep) error {
+func (i agentIdentity) reconcileClusterRole(ctx context.Context, agent *sympoziumv1alpha1.Agent, name string, labels map[string]string, rules []rbacv1.PolicyRule, subject rbacv1.Subject, keep *agentRBACKeep) error {
 	owned := func(obj client.Object) error {
 		if obj.GetResourceVersion() != "" && obj.GetAnnotations()[annotationAgentUID] != string(agent.UID) {
 			return refuseIdentity("%T %q already exists and is not owned by Agent %q; refusing to adopt it", obj, name, agent.Name)
@@ -296,7 +383,7 @@ func (r *AgentRunReconciler) reconcileAgentClusterRole(ctx context.Context, agen
 	annotations := map[string]string{annotationAgentUID: string(agent.UID)}
 
 	role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+	if _, err := controllerutil.CreateOrUpdate(ctx, i.Client, role, func() error {
 		if err := owned(role); err != nil {
 			return err
 		}
@@ -308,7 +395,7 @@ func (r *AgentRunReconciler) reconcileAgentClusterRole(ctx context.Context, agen
 	keep.clusterRoles[name] = struct{}{}
 
 	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+	if _, err := controllerutil.CreateOrUpdate(ctx, i.Client, binding, func() error {
 		if err := owned(binding); err != nil {
 			return err
 		}
@@ -324,7 +411,7 @@ func (r *AgentRunReconciler) reconcileAgentClusterRole(ctx context.Context, agen
 }
 
 // pruneAgentRBAC deletes the RBAC objects managed for the Agent that keep does
-// not name. Only objects the Agent owns (by owner reference, or by recorded UID
+// not cover. Only objects the Agent owns (by owner reference, or by recorded UID
 // for cluster-scoped ones) are touched.
 func pruneAgentRBAC(ctx context.Context, c client.Client, agent *sympoziumv1alpha1.Agent, keep *agentRBACKeep) error {
 	selector := client.MatchingLabels{labelAgentIdentity: agent.Name, labelAgentNamespace: agent.Namespace}
@@ -340,7 +427,7 @@ func pruneAgentRBAC(ctx context.Context, c client.Client, agent *sympoziumv1alph
 		return err
 	}
 	for i := range roles.Items {
-		if _, ok := keep.roles[roles.Items[i].Name]; !ok && metav1.IsControlledBy(&roles.Items[i], agent) {
+		if !keep.has(keep.roles, roles.Items[i].Name) && metav1.IsControlledBy(&roles.Items[i], agent) {
 			if err := del(&roles.Items[i]); err != nil {
 				return err
 			}
@@ -351,7 +438,7 @@ func pruneAgentRBAC(ctx context.Context, c client.Client, agent *sympoziumv1alph
 		return err
 	}
 	for i := range bindings.Items {
-		if _, ok := keep.roleBindings[bindings.Items[i].Name]; !ok && metav1.IsControlledBy(&bindings.Items[i], agent) {
+		if !keep.has(keep.roleBindings, bindings.Items[i].Name) && metav1.IsControlledBy(&bindings.Items[i], agent) {
 			if err := del(&bindings.Items[i]); err != nil {
 				return err
 			}
@@ -363,7 +450,7 @@ func pruneAgentRBAC(ctx context.Context, c client.Client, agent *sympoziumv1alph
 	}
 	for i := range clusterRoles.Items {
 		item := &clusterRoles.Items[i]
-		if _, ok := keep.clusterRoles[item.Name]; !ok && item.Annotations[annotationAgentUID] == string(agent.UID) {
+		if !keep.has(keep.clusterRoles, item.Name) && item.Annotations[annotationAgentUID] == string(agent.UID) {
 			if err := del(item); err != nil {
 				return err
 			}
@@ -375,7 +462,7 @@ func pruneAgentRBAC(ctx context.Context, c client.Client, agent *sympoziumv1alph
 	}
 	for i := range clusterBindings.Items {
 		item := &clusterBindings.Items[i]
-		if _, ok := keep.clusterRoleBindings[item.Name]; !ok && item.Annotations[annotationAgentUID] == string(agent.UID) {
+		if !keep.has(keep.clusterRoleBindings, item.Name) && item.Annotations[annotationAgentUID] == string(agent.UID) {
 			if err := del(item); err != nil {
 				return err
 			}

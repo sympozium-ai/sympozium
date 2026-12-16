@@ -169,6 +169,24 @@ func TestPerAgentRefusesRunOnlyRBAC(t *testing.T) {
 	if err := CheckRun(declared, undeclared); err != nil {
 		t.Fatalf("lifecycle RBAC copied from the Agent refused: %v", err)
 	}
+
+	// A SkillPack brings a sidecar and its RBAC: only the Agent's own may run
+	// as the shared account. Fewer than the Agent lists is fine.
+	skilled := perAgent()
+	skilled.Spec.Skills = []api.SkillRef{{SkillPackRef: "k8s-ops"}, {SkillPackRef: "web-endpoint"}}
+	extra := run()
+	extra.Spec.Skills = []api.SkillRef{{SkillPackRef: "k8s-ops"}, {SkillPackRef: "node-admin"}}
+	if err := CheckRun(skilled, extra); err == nil || !strings.Contains(err.Error(), `"node-admin"`) {
+		t.Fatalf("a SkillPack the PerAgent Agent does not list: %v", err)
+	}
+	if err := CheckRun(agent(), extra); err != nil {
+		t.Fatalf("a run-level SkillPack on a PerRun Agent refused: %v", err)
+	}
+	subset := run()
+	subset.Spec.Skills = []api.SkillRef{{SkillPackRef: "skillpack-k8s-ops", Params: map[string]string{"repo": "x"}}, {ConfigMapRef: "notes"}}
+	if err := CheckRun(skilled, subset); err != nil {
+		t.Fatalf("a subset of the Agent's SkillPacks refused: %v", err)
+	}
 }
 
 // A declared mount over a protected path is not enough: the volume behind it
