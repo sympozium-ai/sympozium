@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.13.1](https://github.com/sympozium-ai/sympozium/compare/v0.13.0...v0.13.1) (2026-12-11)
+
+
+### Features
+
+* **agent-runner:** make tool output limit configurable ([#697](https://github.com/sympozium-ai/sympozium/issues/697)) ([7fa062e](https://github.com/sympozium-ai/sympozium/commit/7fa062e47344a54b958baf457ac9f930aea08c42))
+* **ensemble:** add cleanup policy to agentConfigs for scheduled runs ([#713](https://github.com/sympozium-ai/sympozium/issues/713)) ([bbd9ca3](https://github.com/sympozium-ai/sympozium/commit/bbd9ca3612c6c434cddc62a640e96cf25515cd33))
+* **skills:** sidecar target validation and one shared tool executor (carries [#678](https://github.com/sympozium-ai/sympozium/issues/678)) ([#728](https://github.com/sympozium-ai/sympozium/issues/728)) ([8f757ec](https://github.com/sympozium-ai/sympozium/commit/8f757ecd72f896333119afaef5276e3d37197d52))
+* **tui:** add input history for slash commands ([#714](https://github.com/sympozium-ai/sympozium/issues/714)) ([cc0ead0](https://github.com/sympozium-ai/sympozium/commit/cc0ead0adaea0b276e2bdf832a04eef924d816ef))
+
+
+### Bug Fixes
+
+* **agent-runner:** start run timeout after OTel init and memory pre-flight ([#725](https://github.com/sympozium-ai/sympozium/issues/725)) ([9dd87c9](https://github.com/sympozium-ai/sympozium/commit/9dd87c950f0411b6883285010d839b30820a3e15))
+* **channels:** wire NATS auth, NATS ingress policy, and Discord nil user guard ([#721](https://github.com/sympozium-ai/sympozium/issues/721)) ([97759cd](https://github.com/sympozium-ai/sympozium/commit/97759cdb7fa7c55bde11c73f7d27ca193804a5f7))
+* **chart:** narrow pre-delete hook deployment RBAC to release namespace ([#336](https://github.com/sympozium-ai/sympozium/issues/336)) ([#726](https://github.com/sympozium-ai/sympozium/issues/726)) ([e12ef01](https://github.com/sympozium-ai/sympozium/commit/e12ef0179b87a013a2837a99972d8dc1425f8698))
+* **chart:** pin bundled model gateway PostgreSQL to 17.12-alpine ([#727](https://github.com/sympozium-ai/sympozium/issues/727)) ([3cce398](https://github.com/sympozium-ai/sympozium/commit/3cce398802b2f27c3c972d50f254d53c78dcdeda))
+* **controller:** tighten classifyFailureReason policy and infra substring buckets ([#724](https://github.com/sympozium-ai/sympozium/issues/724)) ([df9f4bc](https://github.com/sympozium-ai/sympozium/commit/df9f4bcb6bb4092bf6a63cdd6e2645476153bb39))
+* **mcpbridge:** dispatch requests written before the watcher starts ([#691](https://github.com/sympozium-ai/sympozium/issues/691)) ([c609dcc](https://github.com/sympozium-ai/sympozium/commit/c609dcca410e76fa3d6670a647fe0989d2952398))
+* **sidecartools:** make end-of-options marker opt-out ([#301](https://github.com/sympozium-ai/sympozium/issues/301)) ([#708](https://github.com/sympozium-ai/sympozium/issues/708)) ([290d9f1](https://github.com/sympozium-ai/sympozium/commit/290d9f126fb61905710cd57aae902d26018144fe))
+* **web:** suggest a Claude model Anthropic still serves ([#715](https://github.com/sympozium-ai/sympozium/issues/715)) ([8aafe9f](https://github.com/sympozium-ai/sympozium/commit/8aafe9f7d0556844ef3f0a1076a37cb72fa9a6bd))
+
 ## [0.13.0](https://github.com/sympozium-ai/sympozium/compare/v0.12.2...v0.13.0) (2026-11-03)
 
 

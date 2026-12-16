@@ -21,6 +21,11 @@ Components:
 ⚠️  Gateway is enabled. Make sure Gateway API CRDs are installed:
   kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml
 {{- end }}
+{{- if and .Values.nats.enabled .Values.nats.auth.enabled .Values.nats.auth.existingSecret (not (include "sympozium.natsChannelAuthEnabled" .)) }}
+
+⚠️  NATS channel account skipped: Secret "{{ .Values.nats.auth.existingSecret }}" in namespace "{{ include "sympozium.namespace" . }}" does not provide a "channel-password" key (or Helm rendered without cluster lookup).
+    The sympozium-control and sympozium-bridge accounts remain active. To enable authenticated channel pods, add a letter-prefixed "channel-password" key to "{{ .Values.nats.auth.existingSecret }}" and re-run `helm upgrade` (or pass `--set nats.auth.channelAccount=true` for offline `helm template`/GitOps renders).
+{{- end }}
 {{- /*
   Warn only on the upgrade that crosses into versioned memory: read the
   pre-upgrade chart version from the controller Deployment's helm.sh/chart

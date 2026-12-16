@@ -131,6 +131,11 @@ func (b *Bridge) Start(ctx context.Context) error {
 		"basePath", b.BasePath,
 	)
 
+	// Clear any stale readiness marker before setting up watches so a restarting
+	// bridge never advertises readiness before /ipc/output is watched.
+	readyPath := filepath.Join(b.BasePath, BridgeReadyFile)
+	_ = os.Remove(readyPath)
+
 	// Create IPC directory structure
 	dirs := []string{DirInput, DirOutput, DirSpawn, DirTools, DirMessages, DirSchedules, DirPrompts, DirContext}
 	for _, dir := range dirs {
@@ -147,8 +152,19 @@ func (b *Bridge) Start(ctx context.Context) error {
 	}
 	b.Watcher = watcher
 
+	// Register the /ipc/output watch synchronously before publishing the
+	// readiness marker so short-lived agent paths (skip, dry-run, canary) can
+	// emit result.json as soon as BridgeReadyFile appears without racing watch
+	// installation.
+	outputPath := filepath.Join(b.BasePath, DirOutput)
+	outputEvents, err := b.Watcher.Watch(ctx, outputPath)
+	if err != nil {
+		_ = watcher.Close()
+		return fmt.Errorf("watching output directory %s: %w", outputPath, err)
+	}
+
 	// Watch for agent output
-	go b.watchOutput(ctx)
+	go b.consumeOutput(ctx, outputEvents)
 
 	// Watch for spawn requests
 	go b.watchSpawnRequests(ctx)
@@ -176,6 +192,14 @@ func (b *Bridge) Start(ctx context.Context) error {
 	// Subscribe to inbound events from the control plane
 	go b.subscribeToInbound(ctx)
 
+	if err := writeReadyMarker(readyPath); err != nil {
+		b.Log.Error(err, "failed to write bridge readiness marker", "path", readyPath)
+	} else {
+		defer func() {
+			_ = os.Remove(readyPath)
+		}()
+	}
+
 	// Wait for context cancellation or agent completion.
 	select {
 	case <-ctx.Done():
@@ -183,25 +207,26 @@ func (b *Bridge) Start(ctx context.Context) error {
 		// Agent wrote result.json — give NATS publish a moment to flush,
 		// then exit so the Job can complete.
 		b.Log.Info("Agent completed, bridge exiting after grace period")
-		time.Sleep(2 * time.Second)
+		grace := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			grace.Stop()
+		case <-grace.C:
+		}
 	}
 	return watcher.Close()
 }
 
-// watchOutput watches /ipc/output/ for agent results and streams.
-func (b *Bridge) watchOutput(ctx context.Context) {
-	outputPath := filepath.Join(b.BasePath, DirOutput)
-	events, err := b.Watcher.Watch(ctx, outputPath)
-	if err != nil {
-		b.Log.Error(err, "failed to watch output directory")
-		return
-	}
-
+// consumeOutput processes file events from /ipc/output/ for agent results and streams.
+func (b *Bridge) consumeOutput(ctx context.Context, events <-chan FileEvent) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case fileEvent := <-events:
+		case fileEvent, ok := <-events:
+			if !ok {
+				return
+			}
 			b.handleOutputFile(ctx, fileEvent)
 		}
 	}

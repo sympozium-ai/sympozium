@@ -3,6 +3,7 @@ package webproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	sympoziumv1alpha1 "github.com/sympozium-ai/sympozium/api/v1alpha1"
 	"github.com/sympozium-ai/sympozium/internal/eventbus"
+	"github.com/sympozium-ai/sympozium/internal/ipc"
 	"github.com/sympozium-ai/sympozium/internal/sessionkey"
 )
 
@@ -260,13 +262,8 @@ func (p *Proxy) executeAgentTask(ctx context.Context, task string, session *mcpS
 		},
 	}
 
-	if err := p.k8s.Create(ctx, run); err != nil {
-		return "", fmt.Errorf("failed to create agent run: %w", err)
-	}
-
-	p.log.Info("Created AgentRun from MCP request", "run", run.Name, "instance", inst.Name)
-
-	// Wait for completion
+	// Subscribe before creating the AgentRun so fast completions (including
+	// preRun skips that never call an LLM) cannot fire before the wait starts.
 	completedCh, err := p.eventBus.Subscribe(ctx, eventbus.TopicAgentRunCompleted)
 	if err != nil {
 		return "", err
@@ -275,6 +272,12 @@ func (p *Proxy) executeAgentTask(ctx context.Context, task string, session *mcpS
 	if err != nil {
 		return "", err
 	}
+
+	if err := p.k8s.Create(ctx, run); err != nil {
+		return "", fmt.Errorf("failed to create agent run: %w", err)
+	}
+
+	p.log.Info("Created AgentRun from MCP request", "run", run.Name, "instance", inst.Name)
 
 	timeout := time.After(10 * time.Minute)
 	for {
@@ -287,10 +290,12 @@ func (p *Proxy) executeAgentTask(ctx context.Context, task string, session *mcpS
 			if !p.answersRun(ctx, run, event) {
 				continue
 			}
-			var result struct {
-				Response string `json:"response"`
-			}
+			var result completedEventResult
 			_ = json.Unmarshal(event.Data, &result)
+			if result.Status == ipc.ResultStatusSkipped {
+				p.log.Info("AgentRun skipped while MCP proxy was waiting", "run", run.Name, "reason", strings.TrimSpace(result.Response))
+				return "", errors.New(skippedRunMessage(result.Response))
+			}
 			if result.Response == "" {
 				return "(no response)", nil
 			}

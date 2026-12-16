@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/sympozium-ai/sympozium/internal/ipc"
 )
 
 // canaryResult is the structured JSON output of a canary health check run.
@@ -222,7 +224,7 @@ func checkLLMConnection(ctx context.Context) canaryCheck {
 	case "bedrock":
 		p, err = newBedrockProvider(ctx, model, "Respond with exactly: OK", "Say OK", nil)
 	default:
-		p, err = newOpenAIProvider(provider, apiKey, baseURL, model, "Respond with exactly: OK", "Say OK", nil, canaryHeaders)
+		p, err = newOpenAICompatProvider(provider, apiKey, baseURL, model, "Respond with exactly: OK", "Say OK", nil, canaryHeaders)
 	}
 	if err != nil {
 		return canaryCheck{Name: "LLM Connection", Status: "fail", Details: err.Error()}
@@ -285,8 +287,8 @@ func resolveAPIKey() string {
 
 func emitCanaryResult(result string) {
 	log.Println("canary mode — running health checks")
-	// Brief pause for ipc-bridge sidecar setup.
-	time.Sleep(3 * time.Second)
+	// Wait for the ipc-bridge sidecar to signal that its /ipc/output watch is active.
+	waitForBridgeReady(context.Background(), ipc.BridgeReadyPath, defaultBridgeReadyTimeout)
 
 	res := agentResult{
 		Status:   "success",

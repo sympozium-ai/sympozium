@@ -92,7 +92,10 @@ func main() {
 
 	log := zap.New(zap.UseDevMode(false)).WithName("channel-slack")
 
-	bus, err := eventbus.NewNATSEventBus(eventBusURL)
+	// Channels deliberately use core NATS so their credential can be scoped to
+	// channel subjects without JetStream management permissions; publishes are
+	// still captured by the sympozium JetStream stream.
+	bus, err := eventbus.NewCoreNATSEventBus(eventBusURL)
 	if err != nil {
 		log.Error(err, "failed to connect to event bus")
 		os.Exit(1)

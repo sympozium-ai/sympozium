@@ -18,6 +18,7 @@ import (
 
 	sympoziumv1alpha1 "github.com/sympozium-ai/sympozium/api/v1alpha1"
 	"github.com/sympozium-ai/sympozium/internal/eventbus"
+	"github.com/sympozium-ai/sympozium/internal/ipc"
 	"github.com/sympozium-ai/sympozium/internal/sessionkey"
 )
 
@@ -291,6 +292,22 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, r *http.Request, run *symp
 			if !p.answersRun(ctx, run, event) {
 				continue
 			}
+			var result completedEventResult
+			_ = json.Unmarshal(event.Data, &result)
+			if result.Status == ipc.ResultStatusSkipped {
+				p.log.Info("AgentRun skipped while web proxy was streaming", "run", runName, "reason", strings.TrimSpace(result.Response))
+				errResp := map[string]interface{}{
+					"error": map[string]string{
+						"message": skippedRunMessage(result.Response),
+						"type":    "agent_skipped",
+					},
+				}
+				data, _ := json.Marshal(errResp)
+				fmt.Fprintf(w, "data: %s\n\n", data)
+				fmt.Fprint(w, "data: [DONE]\n\n")
+				flusher.Flush()
+				return
+			}
 			// Send final chunk with finish_reason
 			stop := "stop"
 			resp := ChatCompletionResponse{
@@ -374,10 +391,13 @@ func (p *Proxy) blockingResponse(w http.ResponseWriter, r *http.Request, run *sy
 				continue
 			}
 			// Try to get the response from the event data first
-			var result struct {
-				Response string `json:"response"`
-			}
+			var result completedEventResult
 			_ = json.Unmarshal(event.Data, &result)
+			if result.Status == ipc.ResultStatusSkipped {
+				p.log.Info("AgentRun skipped while web proxy was waiting", "run", runName, "reason", strings.TrimSpace(result.Response))
+				writeError(w, http.StatusUnprocessableEntity, skippedRunMessage(result.Response))
+				return
+			}
 
 			content := result.Response
 			if content == "" && len(contentParts) > 0 {

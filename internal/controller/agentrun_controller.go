@@ -791,6 +791,14 @@ func (r *AgentRunReconciler) prepareTaskPrerequisites(
 			return nil, &ctrl.Result{}, fmt.Errorf("creating sidecar tools ConfigMap: %w", err)
 		}
 	}
+	if len(sidecars) > 0 {
+		if err := r.ensureToolExecutorConfigMap(ctx, agentRun); err != nil {
+			if isToolExecutorConfigMapConflict(err) {
+				return nil, &ctrl.Result{}, r.failRun(ctx, agentRun, err.Error())
+			}
+			return nil, &ctrl.Result{}, err
+		}
+	}
 
 	// If the memory skill is attached, verify the memory server Deployment exists
 	// AND has at least one ready replica before creating the pod. The instance
@@ -4068,6 +4076,7 @@ func (r *AgentRunReconciler) buildContainers(
 		mounts := []corev1.VolumeMount{
 			{Name: "ipc", MountPath: "/ipc"},
 			{Name: "tmp", MountPath: "/tmp"},
+			toolExecutorVolumeMount(),
 		}
 		if sc.sidecar.MountWorkspace {
 			mounts = append(mounts, corev1.VolumeMount{Name: "workspace", MountPath: "/workspace"})
@@ -4776,6 +4785,11 @@ func (r *AgentRunReconciler) buildVolumes(agentRun *sympoziumv1alpha1.AgentRun, 
 		})
 	}
 
+	// Every skill sidecar mounts the canonical tool-executor script.
+	if len(sidecars) > 0 {
+		volumes = append(volumes, toolExecutorVolume(agentRun))
+	}
+
 	// Add the read-only sidecar-tools manifest volume when any sidecar declares
 	// native tools. Sourced from the controller-written ConfigMap.
 	if sidecarsHaveTools(sidecars) {
@@ -4913,6 +4927,7 @@ var reservedVolumeNames = map[string]struct{}{
 	"harness-home":         {},
 	gateChannelVolume:      {},
 	runAPIAccessVolumeName: {},
+	toolExecutorVolumeName: {},
 }
 
 func isReservedVolumeName(name string) bool {
