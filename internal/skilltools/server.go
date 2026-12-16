@@ -142,8 +142,10 @@ func NewServer(cfg Config) (*Server, error) {
 		sem:     make(chan struct{}, cfg.MaxConcurrent),
 	}
 	for _, t := range permitted {
+		if _, exists := s.tools[t.Name]; !exists {
+			s.order = append(s.order, t.Name)
+		}
 		s.tools[t.Name] = t
-		s.order = append(s.order, t.Name)
 		if t.Parameters != nil {
 			compiler := jsonschema.NewCompiler()
 			url := "urn:sympozium:skill-tool:" + t.Name
@@ -155,6 +157,8 @@ func NewServer(cfg Config) (*Server, error) {
 				return nil, fmt.Errorf("tool %s input schema: %w", t.Name, err)
 			}
 			s.schemas[t.Name] = sch
+		} else {
+			delete(s.schemas, t.Name)
 		}
 	}
 
@@ -214,12 +218,17 @@ func (s *Server) handleJSONRPC(w http.ResponseWriter, r *http.Request) {
 		writeError(w, nil, -32700, "parse error")
 		return
 	}
+	if !validRPCID(req.ID) {
+		writeError(w, nil, -32600, "id must be a string, number, or null")
+		return
+	}
 	if req.JSONRPC != "2.0" || req.Method == "" {
 		writeError(w, req.ID, -32600, "invalid request")
 		return
 	}
-	if !validRPCID(req.ID) {
-		writeError(w, nil, -32600, "id must be a string, number, or null")
+	if len(req.ID) == 0 {
+		// JSON-RPC 2.0 notifications carry no id and receive no response body.
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
@@ -365,6 +374,13 @@ func (s *Server) dispatch(ctx context.Context, tool sidecartools.Tool, argsJSON 
 	if err != nil {
 		return "", err
 	}
+	if s.cfg.ExecTimeout > 0 {
+		timeoutSec := int((s.cfg.ExecTimeout + time.Second - 1) / time.Second)
+		if timeoutSec < 1 {
+			timeoutSec = 1
+		}
+		req.Timeout = timeoutSec
+	}
 
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -377,7 +393,9 @@ func (s *Server) dispatch(ctx context.Context, tool sidecartools.Tool, argsJSON 
 	if err := os.MkdirAll(s.cfg.IPCToolsDir, 0o755); err != nil {
 		return "", fmt.Errorf("creating %s: %w", s.cfg.IPCToolsDir, err)
 	}
-	if err := os.WriteFile(reqPath, data, 0o644); err != nil {
+	// Write via a hidden temp file and rename so tool-executor.sh's
+	// exec-request-*.json glob never observes a partial write.
+	if err := writeExecRequestAtomic(s.cfg.IPCToolsDir, reqPath, data); err != nil {
 		return "", fmt.Errorf("writing exec request: %w", err)
 	}
 	log.Printf("skill-tools: dispatched %s (%s) target=%s", tool.Name, req.ID, req.Target)
@@ -385,9 +403,13 @@ func (s *Server) dispatch(ctx context.Context, tool sidecartools.Tool, argsJSON 
 	deadline := time.Now().Add(s.cfg.ExecTimeout)
 	for {
 		if info, err := os.Stat(resPath); err == nil && info.Size() > s.cfg.MaxOutputBytes+(64<<10) {
+			_ = os.Remove(reqPath)
+			_ = os.Remove(resPath)
 			return "", fmt.Errorf("tool %s result file exceeded the %d-byte output limit", tool.Name, s.cfg.MaxOutputBytes)
 		}
 		if res, ok := readExecResult(resPath); ok {
+			_ = os.Remove(reqPath)
+			_ = os.Remove(resPath)
 			if int64(len(res.Stdout)+len(res.Stderr)) > s.cfg.MaxOutputBytes {
 				return "", fmt.Errorf("tool %s output exceeded %d bytes", tool.Name, s.cfg.MaxOutputBytes)
 			}
@@ -408,6 +430,36 @@ func (s *Server) dispatch(ctx context.Context, tool sidecartools.Tool, argsJSON 
 		case <-time.After(resultPollInterval):
 		}
 	}
+}
+
+func writeExecRequestAtomic(dir, dst string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, ".exec-request-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // execResult mirrors what tool-executor.sh writes.

@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// execRequestSeq disambiguates concurrent calls that land in the same clock tick.
+var execRequestSeq atomic.Uint64
 
 // ExecRequest is the JSON written to /ipc/tools/exec-request-*.json and read by
 // tool-executor.sh in a skill sidecar. Only the fields a native sidecar tool
@@ -75,7 +79,7 @@ func BuildExecRequest(tool Tool, argsJSON string, meta map[string]string) (ExecR
 	}
 
 	return ExecRequest{
-		ID:      fmt.Sprintf("%d", time.Now().UnixNano()),
+		ID:      fmt.Sprintf("%d-%d", time.Now().UnixNano(), execRequestSeq.Add(1)),
 		Argv:    argv,
 		Stdin:   stdin,
 		WorkDir: "/workspace",

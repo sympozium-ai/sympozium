@@ -172,7 +172,15 @@ func TestServer_ToolsCall_DispatchesExecRequest(t *testing.T) {
 				if !strings.HasPrefix(e.Name(), "exec-request-") {
 					continue
 				}
-				raw, err := os.ReadFile(filepath.Join(toolsDir, e.Name()))
+				full := filepath.Join(toolsDir, e.Name())
+				info, err := os.Stat(full)
+				if err != nil {
+					continue
+				}
+				if perm := info.Mode().Perm(); perm&0o444 != 0o444 {
+					t.Errorf("request file mode = %o, want world-readable (0644) for sidecar", perm)
+				}
+				raw, err := os.ReadFile(full)
 				if err != nil {
 					continue
 				}
@@ -377,5 +385,164 @@ func TestServerNameIsReserved(t *testing.T) {
 	if !sympoziumv1alpha1.IsReservedName(ServerName) {
 		t.Errorf("ServerName %q is outside the reserved %q prefix; an operator could claim it",
 			ServerName, sympoziumv1alpha1.ReservedNamePrefix)
+	}
+}
+
+func TestServer_ToolsCall_PropagatesExecTimeoutAndCleansIPCFiles(t *testing.T) {
+	dir := t.TempDir()
+	toolsDir := filepath.Join(dir, "tools")
+	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	s, err := NewServer(Config{
+		ManifestPath: writeManifest(t, dir),
+		IPCToolsDir:  toolsDir,
+		ExecTimeout:  15 * time.Second,
+		LoadTimeout:  2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	gotTimeout := make(chan int, 1)
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			entries, _ := os.ReadDir(toolsDir)
+			for _, e := range entries {
+				if !strings.HasPrefix(e.Name(), "exec-request-") {
+					continue
+				}
+				full := filepath.Join(toolsDir, e.Name())
+				info, err := os.Stat(full)
+				if err != nil {
+					continue
+				}
+				if perm := info.Mode().Perm(); perm&0o444 != 0o444 {
+					t.Errorf("request file mode = %o, want world-readable (0644) for sidecar", perm)
+				}
+				raw, err := os.ReadFile(full)
+				if err != nil {
+					continue
+				}
+				var req struct {
+					ID      string `json:"id"`
+					Timeout int    `json:"timeout"`
+				}
+				if err := json.Unmarshal(raw, &req); err != nil || req.ID == "" {
+					continue
+				}
+				gotTimeout <- req.Timeout
+				out, _ := json.Marshal(map[string]any{"id": req.ID, "exitCode": 0, "stdout": "ok"})
+				_ = os.WriteFile(filepath.Join(toolsDir, "exec-result-"+req.ID+".json"), out, 0o644)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		gotTimeout <- -1
+	}()
+
+	resp := call(t, s, "tools/call", mcpbridge.MCPToolCallParams{
+		Name:      "kubectl_get",
+		Arguments: json.RawMessage(`{"resource":"pods"}`),
+	})
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error: %+v", resp.Error)
+	}
+	if timeout := <-gotTimeout; timeout != 15 {
+		t.Errorf("dispatched req.Timeout = %d, want 15 (from cfg.ExecTimeout)", timeout)
+	}
+
+	entries, err := os.ReadDir(toolsDir)
+	if err != nil {
+		t.Fatalf("read tools dir: %v", err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("IPC dir still contains files after completed call: %v", names)
+	}
+}
+
+func TestServer_NotificationsReturnAcceptedWithoutBody(t *testing.T) {
+	s, _ := newTestServer(t, "", "")
+	for _, method := range []string{"notifications/initialized", "notifications/cancelled", "notifications/progress"} {
+		t.Run(method, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			body := `{"jsonrpc":"2.0","method":"` + method + `"}`
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			s.handleJSONRPC(rec, req)
+			if rec.Code != http.StatusAccepted {
+				t.Errorf("status = %d, want 202 Accepted (body=%q)", rec.Code, rec.Body.String())
+			}
+			if rec.Body.Len() != 0 {
+				t.Errorf("notification returned non-empty body: %q", rec.Body.String())
+			}
+		})
+	}
+
+	// Explicit `"id": null` is a JSON-RPC request, not a notification, so ping still replies.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":null,"method":"ping"}`))
+	req.Header.Set("Content-Type", "application/json")
+	s.handleJSONRPC(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"result":{}`) {
+		t.Fatalf("ping with null id: status=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestServer_InvalidRequestWithCompositeIDReturnsNullID(t *testing.T) {
+	s, _ := newTestServer(t, "", "")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"1.0","id":{"nested":true},"method":"ping"}`))
+	s.handleJSONRPC(rec, req)
+	var resp struct {
+		ID    json.RawMessage         `json:"id"`
+		Error *mcpbridge.JSONRPCError `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, rec.Body.String())
+	}
+	if resp.Error == nil || resp.Error.Code != -32600 {
+		t.Fatalf("error = %+v, want -32600", resp.Error)
+	}
+	if string(resp.ID) != "null" {
+		t.Errorf("id = %s, want null for malformed composite id", resp.ID)
+	}
+}
+
+func TestNewServer_DeduplicatesManifestToolOrderAndClearsStaleSchema(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sidecar-tools.json")
+	body := `{"tools":[
+      {"name":"kubectl_get","description":"v1","target":"k8s-ops","exec":["kubectl","get"],
+       "positionalArgs":["resource"],
+       "parameters":{"type":"object","required":["resource"],"properties":{"resource":{"type":"string"}}}},
+      {"name":"kubectl_get","description":"v2","target":"k8s-ops","exec":["kubectl","get"]}
+    ]}`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	s, err := NewServer(Config{
+		ManifestPath: path,
+		IPCToolsDir:  filepath.Join(dir, "tools"),
+		ExecTimeout:  500 * time.Millisecond,
+		LoadTimeout:  time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	var res mcpbridge.MCPToolsListResult
+	if err := json.Unmarshal(call(t, s, "tools/list", nil).Result, &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(res.Tools) != 1 || res.Tools[0].Description != "v2" {
+		t.Fatalf("tools = %+v, want single deduplicated kubectl_get v2", res.Tools)
+	}
+	if _, hasSchema := s.schemas["kubectl_get"]; hasSchema {
+		t.Errorf("stale v1 schema remained after v2 tool omitted parameters")
 	}
 }
