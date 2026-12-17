@@ -203,11 +203,21 @@ func (r *AgentReconciler) agentIdentity() agentIdentity {
 // The other class is stripped first, so that nothing failing afterwards (an
 // account name someone else holds, a skill rule the restricted class refuses)
 // leaves it with a grant the Agent's policy has withdrawn.
+//
+// An account of the Agent's name that the Agent does not own is refused, and
+// the Agent's RBAC is removed with the refusal: a binding names its subject,
+// so one left in place would grant the Agent's permissions to that account.
 func (i agentIdentity) reconcile(ctx context.Context, agent *sympoziumv1alpha1.Agent, trusted bool) error {
 	if err := pruneAgentRBAC(ctx, i.Client, agent, &agentRBACKeep{prefix: agentRBACPrefix(trusted)}); err != nil {
 		return err
 	}
 	if err := i.ensureServiceAccount(ctx, agent, trusted); err != nil {
+		var refusal *identityRefusal
+		if stderrors.As(err, &refusal) {
+			if pruneErr := pruneAgentRBAC(ctx, i.Client, agent, newAgentRBACKeep()); pruneErr != nil {
+				return pruneErr
+			}
+		}
 		return err
 	}
 	if err := i.reconcileRBAC(ctx, agent, trusted); err != nil {
@@ -303,32 +313,54 @@ func newAgentRBACKeep() *agentRBACKeep {
 // sidecar RBAC of its skills, filtered by the same Secret-access rule as
 // per-run accounts, and its lifecycle RBAC. Objects for skills or rules the
 // Agent no longer declares are removed.
+//
+// A refusal (a rule the restricted class cannot hold, an object of that name
+// the Agent does not own) does not stop the rest: the refused grant is left
+// out, everything else is reconciled and pruned, and the first refusal is
+// returned at the end. Returning at once would leave what the Agent has
+// dropped bound until someone fixes the Agent. A refused skill keeps nothing
+// from an earlier reconcile either, since those are no longer its rules.
 func (i agentIdentity) reconcileRBAC(ctx context.Context, agent *sympoziumv1alpha1.Agent, trusted bool) error {
 	subject := rbacv1.Subject{Kind: "ServiceAccount", Name: agentServiceAccountName(agent, trusted), Namespace: agent.Namespace}
 	keep := newAgentRBACKeep()
 	log := i.log.WithValues("agent", agent.Name, "namespace", agent.Namespace)
 
+	var refused error
+	// deferRefusal holds a refusal back until after the prune. Any other
+	// error is returned for the caller to retry.
+	deferRefusal := func(err error) error {
+		var refusal *identityRefusal
+		if !stderrors.As(err, &refusal) {
+			return err
+		}
+		if refused == nil {
+			refused = err
+		}
+		return nil
+	}
+
 	for _, sc := range resolveSidecarsForSkills(ctx, i.Client, log, agent.Namespace, agent.Spec.Skills) {
 		rules, clusterRules := sc.sidecar.RBAC, sc.sidecar.ClusterRBAC
 		if !trusted {
 			var err error
-			if rules, err = withoutKeyAccess(rules); err != nil {
-				return refuseIdentity("skill %s: %v", sc.skillPackName, err)
+			if rules, err = withoutKeyAccess(rules); err == nil {
+				clusterRules, err = withoutKeyAccess(clusterRules)
 			}
-			if clusterRules, err = withoutKeyAccess(clusterRules); err != nil {
-				return refuseIdentity("skill %s: %v", sc.skillPackName, err)
+			if err != nil {
+				_ = deferRefusal(refuseIdentity("skill %s: %v", sc.skillPackName, err))
+				continue
 			}
 		}
 		labels := agentRBACLabels(agent, map[string]string{"sympozium.ai/skill": sc.skillPackName})
 		if len(rules) > 0 {
 			name := agentRBACName(trusted, "skill", sc.skillPackName, agent.Name)
-			if err := i.reconcileRole(ctx, agent, name, labels, rbacPolicyRules(rules), subject, keep); err != nil {
+			if err := deferRefusal(i.reconcileRole(ctx, agent, name, labels, rbacPolicyRules(rules), subject, keep)); err != nil {
 				return err
 			}
 		}
 		if len(clusterRules) > 0 {
 			name := agentRBACName(trusted, "cluster-skill", agent.Namespace, agent.Name, sc.skillPackName)
-			if err := i.reconcileClusterRole(ctx, agent, name, labels, rbacPolicyRules(clusterRules), subject, keep); err != nil {
+			if err := deferRefusal(i.reconcileClusterRole(ctx, agent, name, labels, rbacPolicyRules(clusterRules), subject, keep)); err != nil {
 				return err
 			}
 		}
@@ -337,11 +369,14 @@ func (i agentIdentity) reconcileRBAC(ctx context.Context, agent *sympoziumv1alph
 	if lifecycle := agent.Spec.Agents.Default.Lifecycle; lifecycle != nil && len(lifecycle.RBAC) > 0 {
 		labels := agentRBACLabels(agent, map[string]string{"sympozium.ai/component": "lifecycle"})
 		name := agentRBACName(trusted, "lifecycle", agent.Name)
-		if err := i.reconcileRole(ctx, agent, name, labels, rbacPolicyRules(lifecycle.RBAC), subject, keep); err != nil {
+		if err := deferRefusal(i.reconcileRole(ctx, agent, name, labels, rbacPolicyRules(lifecycle.RBAC), subject, keep)); err != nil {
 			return err
 		}
 	}
-	return pruneAgentRBAC(ctx, i.Client, agent, keep)
+	if err := pruneAgentRBAC(ctx, i.Client, agent, keep); err != nil {
+		return err
+	}
+	return refused
 }
 
 func (i agentIdentity) reconcileRole(ctx context.Context, agent *sympoziumv1alpha1.Agent, name string, labels map[string]string, rules []rbacv1.PolicyRule, subject rbacv1.Subject, keep *agentRBACKeep) error {

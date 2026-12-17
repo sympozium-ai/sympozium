@@ -589,3 +589,167 @@ func TestServerModeRunFailsOnAnIdentityRefusal(t *testing.T) {
 		t.Errorf("phase = %q, want Failed", stored.Status.Phase)
 	}
 }
+
+// Deleting a namespace can remove the shared account before the Agent's
+// finalizer runs. The cluster-scoped RBAC, which garbage collection cannot
+// reach, still goes with the Agent.
+func TestAgentDeletionRemovesClusterRBACWhenTheAccountIsAlreadyGone(t *testing.T) {
+	agent := perAgentAgent("docs", nil)
+	agent.Spec.Skills = []sympoziumv1alpha1.SkillRef{{SkillPackRef: "inspector"}}
+	pack := rbacSkillPack("inspector", nil, []sympoziumv1alpha1.RBACRule{podsOnly})
+	scheme := newAgentRunTestScheme(t)
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, pack).WithStatusSubresource(&sympoziumv1alpha1.Agent{}).Build()
+	r := &AgentReconciler{Client: cl, Scheme: scheme, Log: logr.Discard()}
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}
+	clusterName := types.NamespacedName{Name: agentRBACName(false, "cluster-skill", "default", "docs", "inspector")}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(ctx, clusterName, &rbacv1.ClusterRoleBinding{}); err != nil {
+		t.Fatalf("cluster binding: %v", err)
+	}
+
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "sympozium-agent-docs", Namespace: "default"}}
+	if err := cl.Delete(ctx, account); err != nil {
+		t.Fatalf("delete the shared account: %v", err)
+	}
+	var stored sympoziumv1alpha1.Agent
+	if err := cl.Get(ctx, req.NamespacedName, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cl.Get(ctx, clusterName, &rbacv1.ClusterRole{}); !errors.IsNotFound(err) {
+		t.Errorf("ClusterRole outlived the Agent: %v", err)
+	}
+	if err := cl.Get(ctx, clusterName, &rbacv1.ClusterRoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("ClusterRoleBinding outlived the Agent: %v", err)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, &sympoziumv1alpha1.Agent{}); !errors.IsNotFound(err) {
+		t.Errorf("the Agent's finalizer was not released: %v", err)
+	}
+}
+
+var everyCoreResource = sympoziumv1alpha1.RBACRule{APIGroups: []string{""}, Resources: []string{"*"}, Verbs: []string{"get"}}
+
+// A skill the restricted class refuses does not keep a dropped skill's grant
+// bound, and does not cost the skills listed after it theirs.
+func TestARefusedSkillDoesNotBlockThePruneOfADroppedSkill(t *testing.T) {
+	agent := perAgentAgent("docs", nil)
+	agent.Spec.Skills = []sympoziumv1alpha1.SkillRef{{SkillPackRef: "inspector"}, {SkillPackRef: "reader"}}
+	r := newAgentRunTestReconciler(t, agent,
+		rbacSkillPack("inspector", []sympoziumv1alpha1.RBACRule{podsOnly}, []sympoziumv1alpha1.RBACRule{podsOnly}),
+		rbacSkillPack("admin", []sympoziumv1alpha1.RBACRule{everyCoreResource}, nil),
+		rbacSkillPack("reader", []sympoziumv1alpha1.RBACRule{podsOnly}, nil),
+	)
+	ctx := context.Background()
+	dropped := types.NamespacedName{Name: agentRBACName(false, "skill", "inspector", "docs"), Namespace: "default"}
+	droppedCluster := types.NamespacedName{Name: agentRBACName(false, "cluster-skill", "default", "docs", "inspector")}
+	kept := types.NamespacedName{Name: agentRBACName(false, "skill", "reader", "docs"), Namespace: "default"}
+
+	if err := r.agentIdentity().reconcile(ctx, agent, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, dropped, &rbacv1.RoleBinding{}); err != nil {
+		t.Fatalf("binding of the first skill: %v", err)
+	}
+
+	agent.Spec.Skills = []sympoziumv1alpha1.SkillRef{{SkillPackRef: "admin"}, {SkillPackRef: "reader"}}
+	var refusal *identityRefusal
+	if err := r.agentIdentity().reconcile(ctx, agent, false); !stderrors.As(err, &refusal) {
+		t.Fatalf("err = %v, want the restricted class to refuse a rule over every core resource", err)
+	}
+	if err := r.Get(ctx, dropped, &rbacv1.RoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("the dropped skill's binding remains: %v", err)
+	}
+	if err := r.Get(ctx, dropped, &rbacv1.Role{}); !errors.IsNotFound(err) {
+		t.Errorf("the dropped skill's Role remains: %v", err)
+	}
+	if err := r.Get(ctx, droppedCluster, &rbacv1.ClusterRoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("the dropped skill's ClusterRoleBinding remains: %v", err)
+	}
+	if err := r.Get(ctx, kept, &rbacv1.RoleBinding{}); err != nil {
+		t.Errorf("a skill the Agent still lists lost its binding: %v", err)
+	}
+}
+
+// A SkillPack that starts asking for more than the restricted class can hold
+// loses the grant it had: those rules are no longer what it declares.
+func TestASkillThatBecomesRefusedLosesItsEarlierGrant(t *testing.T) {
+	agent := perAgentAgent("docs", nil)
+	agent.Spec.Skills = []sympoziumv1alpha1.SkillRef{{SkillPackRef: "inspector"}}
+	pack := rbacSkillPack("inspector", []sympoziumv1alpha1.RBACRule{podsOnly}, nil)
+	r := newAgentRunTestReconciler(t, agent, pack)
+	ctx := context.Background()
+	name := types.NamespacedName{Name: agentRBACName(false, "skill", "inspector", "docs"), Namespace: "default"}
+
+	if err := r.agentIdentity().reconcile(ctx, agent, false); err != nil {
+		t.Fatal(err)
+	}
+	var stored sympoziumv1alpha1.SkillPack
+	if err := r.Get(ctx, client.ObjectKeyFromObject(pack), &stored); err != nil {
+		t.Fatal(err)
+	}
+	stored.Spec.Sidecar.RBAC = []sympoziumv1alpha1.RBACRule{everyCoreResource}
+	if err := r.Update(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+
+	var refusal *identityRefusal
+	if err := r.agentIdentity().reconcile(ctx, agent, false); !stderrors.As(err, &refusal) {
+		t.Fatalf("err = %v, want a refusal", err)
+	}
+	if err := r.Get(ctx, name, &rbacv1.RoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("the skill kept the binding for rules it no longer declares: %v", err)
+	}
+}
+
+// A binding names an account, not its owner. When the Agent's account is
+// deleted and someone else creates one of the same name, that account must not
+// hold the Agent's RBAC.
+func TestAnAccountTheAgentDoesNotOwnLosesTheAgentsRBAC(t *testing.T) {
+	agent := perAgentAgent("docs", nil)
+	agent.Spec.Skills = []sympoziumv1alpha1.SkillRef{{SkillPackRef: "inspector"}}
+	pack := rbacSkillPack("inspector", []sympoziumv1alpha1.RBACRule{podsOnly}, []sympoziumv1alpha1.RBACRule{podsOnly})
+	r := newAgentRunTestReconciler(t, agent, pack)
+	ctx := context.Background()
+	const account = "sympozium-agent-docs"
+	binding := types.NamespacedName{Name: agentRBACName(false, "skill", "inspector", "docs"), Namespace: "default"}
+	clusterBinding := types.NamespacedName{Name: agentRBACName(false, "cluster-skill", "default", "docs", "inspector")}
+
+	if err := r.agentIdentity().reconcile(ctx, agent, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, binding, &rbacv1.RoleBinding{}); err != nil {
+		t.Fatalf("binding: %v", err)
+	}
+
+	if err := r.Delete(ctx, getServiceAccount(t, r, account)); err != nil {
+		t.Fatal(err)
+	}
+	squatter := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: account, Namespace: "default"}}
+	if err := r.Create(ctx, squatter); err != nil {
+		t.Fatal(err)
+	}
+
+	var refusal *identityRefusal
+	if err := r.agentIdentity().reconcile(ctx, agent, false); !stderrors.As(err, &refusal) {
+		t.Fatalf("err = %v, want a refusal to adopt the account", err)
+	}
+	if err := r.Get(ctx, binding, &rbacv1.RoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("the Agent's RoleBinding still names an account it does not own: %v", err)
+	}
+	if err := r.Get(ctx, clusterBinding, &rbacv1.ClusterRoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("the Agent's ClusterRoleBinding still names an account it does not own: %v", err)
+	}
+	if got := getServiceAccount(t, r, account); len(got.OwnerReferences) != 0 {
+		t.Errorf("the other account was taken over: %#v", got.OwnerReferences)
+	}
+}

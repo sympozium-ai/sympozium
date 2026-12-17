@@ -81,7 +81,10 @@ If you stop using `PerAgent`, or delete the Agent, the account and its RBAC are 
 
 The controller will not **adopt** an account of that name. If a ServiceAccount (or one
 of the Agent's RBAC objects) already exists and the Agent doesn't own it, the run fails
-rather than use it. Delete or rename the existing object.
+rather than use it. Delete or rename the existing object. While the account is not the
+Agent's, the controller also removes the Agent's Roles and bindings, because a binding
+names an account and would otherwise give that account the Agent's permissions. They are
+created again once the account is the Agent's.
 
 ## Permissions
 
@@ -92,6 +95,12 @@ of the skills in the Agent's `spec.skills` (with the same removal of `secrets`,
 by the Agent. The controller updates them as soon as the Agent, its SympoziumPolicy or one
 of its SkillPacks changes, without waiting for a run: removing a skill, or turning off
 `allowSecretAccess`, takes the permission from the account straight away.
+
+A skill whose rules the account cannot hold (for example every core resource, on an Agent
+without Secret access) is refused, and the Agent's runs fail until the skill or the policy
+is changed. The refused skill gets no Role, including one it had before, and the rest
+still applies: the Agent's other skills keep their permissions, and those of a skill the
+Agent no longer lists are removed.
 
 What a single run would bring is refused at admission, when the run is created and when
 it is updated, because every concurrent run shares the account:

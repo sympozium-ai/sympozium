@@ -81,15 +81,12 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 				return ctrl.Result{}, err
 			}
 			// Cluster-scoped RBAC for the shared identity has no owner
-			// reference to garbage-collect it by.
-			owns, err := hasAgentIdentity(ctx, r.Client, &instance)
-			if err != nil {
+			// reference to garbage-collect it by. This does not wait on the
+			// account still being there: a namespace deletion can remove the
+			// account first, and the ClusterRoleBinding left behind would
+			// name the account of an Agent recreated under the same name.
+			if err := cleanupAgentIdentity(ctx, r.Client, &instance); err != nil {
 				return ctrl.Result{}, err
-			}
-			if owns {
-				if err := cleanupAgentIdentity(ctx, r.Client, &instance); err != nil {
-					return ctrl.Result{}, err
-				}
 			}
 			if err := r.cleanupMemoryConfigMap(ctx, &instance); err != nil {
 				log.Error(err, "failed to cleanup memory ConfigMap")
