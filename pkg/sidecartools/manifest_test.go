@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -242,5 +243,39 @@ func TestBuildExecRequest_EndOfOptionsFalseOmitsMarker(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuildExecRequest_UniqueIDsUnderConcurrency(t *testing.T) {
+	const (
+		goroutines = 8
+		perWorker  = 200
+	)
+	tool := Tool{Name: "t", Exec: []string{"true"}}
+	results := make(chan string, goroutines*perWorker)
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				req, err := BuildExecRequest(tool, `{}`, nil)
+				if err != nil {
+					t.Errorf("BuildExecRequest: %v", err)
+					return
+				}
+				results <- req.ID
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	seen := make(map[string]struct{}, goroutines*perWorker)
+	for id := range results {
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate ExecRequest ID %q generated under concurrent calls", id)
+		}
+		seen[id] = struct{}{}
 	}
 }
