@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -116,6 +117,83 @@ func TestWriteJSON_CreatesSubdirectories(t *testing.T) {
 
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		t.Error("expected file to be created through nested directories")
+	}
+}
+
+func TestWriteJSON_AtomicReplaceLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "result.json")
+
+	writeJSON(path, agentResult{Status: "success", Response: "initial"})
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat result.json: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o644 {
+		t.Errorf("result.json mode = %o, want 644", perm)
+	}
+
+	// Concurrent reader polling during repeated overwrites must never observe
+	// an empty or partially written JSON file.
+	stop := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				errCh <- nil
+				return
+			default:
+				data, readErr := os.ReadFile(path)
+				if readErr != nil {
+					errCh <- readErr
+					return
+				}
+				if !json.Valid(data) {
+					errCh <- fmt.Errorf("observed invalid JSON during write: %q", string(data))
+					return
+				}
+			}
+		}
+	}()
+
+	for i := range 40 {
+		writeJSON(path, agentResult{
+			Status:   "success",
+			Response: fmt.Sprintf("iteration-%d-%s", i, strings.Repeat("x", 4096)),
+		})
+	}
+	close(stop)
+	if readErr := <-errCh; readErr != nil {
+		t.Fatal(readErr)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "result.json" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("directory entries = %v, want only [result.json]", names)
+	}
+}
+
+func TestWriteJSON_MarshalErrorLeavesNoFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "result.json")
+
+	writeJSON(path, func() {})
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no files after marshal error, got %d", len(entries))
 	}
 }
 

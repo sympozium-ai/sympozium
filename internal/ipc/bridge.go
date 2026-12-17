@@ -59,9 +59,15 @@ type Bridge struct {
 	EventBus           eventbus.EventBus
 	Log                logr.Logger
 	Watcher            *Watcher
-	agentDone          chan struct{} // signalled when result.json is received
-	processedFiles     sync.Map      // dedup fsnotify Create+Write for the same file
-	SuppressCompletion bool          // when true, do not publish TopicAgentRunCompleted (gate mode)
+	agentDone          chan struct{} // closed once when valid result.json is received
+	agentDoneOnce      sync.Once
+	processedFiles     sync.Map // dedup fsnotify Create+Write for the same file
+	SuppressCompletion bool     // when true, do not publish TopicAgentRunCompleted (gate mode)
+
+	// Bounded retry settings for reading output JSON files that may still be
+	// written in place by non-atomic writers. Zero values use package defaults.
+	outputJSONRetryInterval time.Duration
+	outputJSONRetryTimeout  time.Duration
 
 	// enforceOutboundChannels is true when the ALLOWED_OUTBOUND_CHANNELS env is
 	// present (set by the controller). When true, outbound tool messages whose
@@ -232,21 +238,95 @@ func (b *Bridge) consumeOutput(ctx context.Context, events <-chan FileEvent) {
 	}
 }
 
+const (
+	defaultOutputJSONRetryInterval = 10 * time.Millisecond
+	defaultOutputJSONRetryTimeout  = 500 * time.Millisecond
+)
+
+func (b *Bridge) signalAgentDone() {
+	b.agentDoneOnce.Do(func() {
+		close(b.agentDone)
+	})
+}
+
+func isRecognizedOutputFile(filename string) bool {
+	return filename == "result.json" ||
+		strings.HasPrefix(filename, "result-") ||
+		filename == "status.json" ||
+		(len(filename) > 7 && filename[:7] == "stream-")
+}
+
+// readOutputJSON reads path and retries for a bounded window when the file is
+// temporarily empty or contains incomplete JSON (for example, when a writer
+// creates the file in place before finishing the write).
+func (b *Bridge) readOutputJSON(ctx context.Context, path string) ([]byte, error) {
+	interval := b.outputJSONRetryInterval
+	if interval <= 0 {
+		interval = defaultOutputJSONRetryInterval
+	}
+	timeout := b.outputJSONRetryTimeout
+	if timeout <= 0 {
+		timeout = defaultOutputJSONRetryTimeout
+	}
+
+	deadline := time.Now().Add(timeout)
+	var lastLen int
+	for {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if json.Valid(data) {
+			return data, nil
+		}
+		lastLen = len(data)
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("output file %s did not contain valid JSON after %s (%d bytes)", path, timeout, lastLen)
+		}
+		wait := interval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // handleOutputFile processes a file created in /ipc/output/.
 func (b *Bridge) handleOutputFile(ctx context.Context, fe FileEvent) {
+	filename := filepath.Base(fe.Path)
+	if !isRecognizedOutputFile(filename) {
+		return
+	}
+
 	// fsnotify fires both Create and Write for the same file; deduplicate.
 	if _, loaded := b.processedFiles.LoadOrStore(fe.Path, true); loaded {
 		return
 	}
 
-	data, err := os.ReadFile(fe.Path)
-	if err != nil {
-		b.Log.Error(err, "failed to read output file", "path", fe.Path)
-		b.processedFiles.Delete(fe.Path) // allow retry on read error
+	if strings.HasPrefix(filename, "result-") {
+		// A parked attempt's result (see AttemptResult). Not a completion: the
+		// runner is still alive awaiting a verdict, and signalling agentDone
+		// would tear the bridge down mid-chain. The controller reads the
+		// attempt from the runner's stdout marker instead.
+		b.Log.Info("parked attempt result observed; holding the bridge open", "file", filename)
 		return
 	}
 
-	filename := filepath.Base(fe.Path)
+	data, err := b.readOutputJSON(ctx, fe.Path)
+	if err != nil {
+		b.Log.Error(err, "failed to read output file", "path", fe.Path)
+		b.processedFiles.Delete(fe.Path) // allow retry on later write event
+		return
+	}
+
 	metadata := b.metadata()
 
 	switch {
@@ -257,27 +337,27 @@ func (b *Bridge) handleOutputFile(ctx context.Context, fe FileEvent) {
 		if b.SuppressCompletion {
 			b.Log.Info("gate mode: suppressing completion event publication")
 		} else {
-			event, _ := eventbus.NewEvent(eventbus.TopicAgentRunCompleted, metadata, json.RawMessage(data))
+			event, err := eventbus.NewEvent(eventbus.TopicAgentRunCompleted, metadata, json.RawMessage(data))
+			if err != nil {
+				b.Log.Error(err, "failed to build completion event", "path", fe.Path)
+				b.processedFiles.Delete(fe.Path)
+				return
+			}
 			if err := b.EventBus.Publish(ctx, eventbus.TopicAgentRunCompleted, event); err != nil {
 				b.Log.Error(err, "failed to publish completion event")
 			}
 		}
 		// Signal that the agent is done so the bridge can exit.
-		select {
-		case b.agentDone <- struct{}{}:
-		default:
-		}
-
-	case strings.HasPrefix(filename, "result-"):
-		// A parked attempt's result (see AttemptResult). Not a completion: the
-		// runner is still alive awaiting a verdict, and signalling agentDone
-		// would tear the bridge down mid-chain. The controller reads the
-		// attempt from the runner's stdout marker instead.
-		b.Log.Info("parked attempt result observed; holding the bridge open", "file", filename)
+		b.signalAgentDone()
 
 	case filename == "status.json":
 		// Status update
-		event, _ := eventbus.NewEvent("agent.status.update", metadata, json.RawMessage(data))
+		event, err := eventbus.NewEvent("agent.status.update", metadata, json.RawMessage(data))
+		if err != nil {
+			b.Log.Error(err, "failed to build status event", "path", fe.Path)
+			b.processedFiles.Delete(fe.Path)
+			return
+		}
 		if err := b.EventBus.Publish(ctx, "agent.status.update", event); err != nil {
 			b.Log.Error(err, "failed to publish status event")
 		}
@@ -289,7 +369,12 @@ func (b *Bridge) handleOutputFile(ctx context.Context, fe FileEvent) {
 		if b.SuppressCompletion {
 			b.Log.V(1).Info("gate mode: suppressing stream chunk")
 		} else {
-			event, _ := eventbus.NewEvent(eventbus.TopicAgentStreamChunk, metadata, json.RawMessage(data))
+			event, err := eventbus.NewEvent(eventbus.TopicAgentStreamChunk, metadata, json.RawMessage(data))
+			if err != nil {
+				b.Log.Error(err, "failed to build stream chunk event", "path", fe.Path)
+				b.processedFiles.Delete(fe.Path)
+				return
+			}
 			if err := b.EventBus.Publish(ctx, eventbus.TopicAgentStreamChunk, event); err != nil {
 				b.Log.Error(err, "failed to publish stream chunk")
 			}
