@@ -169,39 +169,48 @@ func applyEdits(src string, edits []editOp) (string, []appliedEdit, error) {
 	return src, applied, nil
 }
 
-// atomicWrite writes data to a temp file in the same directory, fsyncs it,
-// restores the original file mode, then renames it over path. The rename is
-// atomic on POSIX filesystems, so a reader never sees a partial file and a
-// crash mid-write leaves the original intact.
+// atomicWrite writes data to a hidden temp file in the same directory, fsyncs
+// it, sets mode (defaulting to 0644 when mode is 0), then renames it over
+// path. The rename is atomic on POSIX filesystems, so readers and IPC watchers
+// never see a partial file and a crash mid-write leaves any existing file
+// intact.
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	if mode == 0 {
 		mode = 0o644
 	}
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".edit-*.tmp")
+	f, err := os.CreateTemp(dir, ".atomic-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	// Best-effort cleanup; a no-op once the rename below succeeds.
-	defer os.Remove(tmp)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
 
 	if _, err := f.Write(data); err != nil {
-		f.Close()
+		_ = f.Close()
 		return err
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
+		_ = f.Close()
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	// os.CreateTemp makes the file 0600; restore the target's real mode.
+	// os.CreateTemp makes the file 0600; apply the target mode.
 	if err := os.Chmod(tmp, mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // renderEditResult returns a compact diff the model can use to verify its own
