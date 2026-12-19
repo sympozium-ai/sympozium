@@ -16,6 +16,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,6 +34,8 @@ type AgentRunTurnReconciler struct {
 	client.Client
 	APIReader        client.Reader
 	ScopedDispatcher *cellnscoped.Dispatcher
+	Recorder         record.EventRecorder
+	refusalEvents    refusalEventTracker
 }
 
 // +kubebuilder:rbac:groups=sympozium.ai,resources=agentrunturns,verbs=get;list;watch;update;patch
@@ -135,12 +138,14 @@ func (r *AgentRunTurnReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				// conversation was admitted under) is final: nothing native
 				// started, and retrying would wait forever. The conversation
 				// itself stays as it is; the caller starts a new one.
+				message := reason + ": the turn's authority no longer matches the conversation's admitted authority; no native operation was started. Start a new conversation."
 				if err := r.updateTurnStatus(ctx, &turn, func(current *api.AgentRunTurn) error {
-					meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionTrue, Reason: "RefusedBeforeAdmission", Message: reason + ": the turn's authority no longer matches the conversation's admitted authority; no native operation was started. Start a new conversation.", ObservedGeneration: current.Generation})
+					meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionTrue, Reason: "RefusedBeforeAdmission", Message: message, ObservedGeneration: current.Generation})
 					return nil
 				}); err != nil {
 					return ctrl.Result{}, err
 				}
+				r.emitTurnRefusalEvent(&turn, parent, reason, message)
 				return r.removeTurnFinalizer(ctx, &turn)
 			}
 			return r.turnUncertain(ctx, &turn, "PreparationUnconfirmed", err)
@@ -169,7 +174,18 @@ func (r *AgentRunTurnReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	s := turn.Status.CellnScoped
 	if !s.StartAttempted {
 		if err := r.ScopedDispatcher.RevalidateAdmission(ctx, prepared); err != nil {
-			return r.turnUncertain(ctx, &turn, "AuthorityChangedBeforeAdmission", err)
+			res, uncertainErr := r.turnUncertain(ctx, &turn, "AuthorityChangedBeforeAdmission", err)
+			if uncertainErr == nil {
+				if reason := cellnauthority.PlatformReason(err); reason != "" {
+					message := reason + ": the turn's authority changed before admission; no native operation was started."
+					r.emitTurnRefusalEvent(&turn, parent, reason, message)
+				} else if cellnscoped.IsUnsupported(err) {
+					const reason = "AUTH_PROTOCOL_UNSUPPORTED"
+					const message = reason + ": the native backend does not advertise the required scoped artifact contract; no fallback was submitted"
+					r.emitTurnRefusalEvent(&turn, parent, reason, message)
+				}
+			}
+			return res, uncertainErr
 		}
 	}
 	if s.ReceiverID == "" {
@@ -215,12 +231,14 @@ func (r *AgentRunTurnReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		if err := r.ScopedDispatcher.RegisterGateway(ctx, final, decision, execution); err != nil {
 			var refusal *cellnscoped.HTTPError
 			if errors.As(err, &refusal) && refusal.Status == 429 && refusal.Reason == modelbudget.ReasonExhausted {
+				message := "AUTH_BUDGET_EXHAUSTED: the original parent allowance refused this unstarted turn. Exact native and gateway registration fences are required before cleanup is confirmed."
 				if err := r.updateTurnStatus(ctx, &turn, func(current *api.AgentRunTurn) error {
-					meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionTrue, Reason: "BudgetExhausted", Message: "AUTH_BUDGET_EXHAUSTED: the original parent allowance refused this unstarted turn. Exact native and gateway registration fences are required before cleanup is confirmed.", ObservedGeneration: current.Generation})
+					meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionTrue, Reason: "BudgetExhausted", Message: message, ObservedGeneration: current.Generation})
 					return nil
 				}); err != nil {
 					return ctrl.Result{}, err
 				}
+				r.emitTurnRefusalEvent(&turn, parent, modelbudget.ReasonExhausted, message)
 				return ctrl.Result{Requeue: true}, nil
 			}
 			return r.turnUncertain(ctx, &turn, "GatewayRegistrationUnconfirmed", err)
