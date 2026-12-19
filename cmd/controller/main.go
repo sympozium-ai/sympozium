@@ -219,6 +219,7 @@ func main() {
 		DynamicClient:                dynamicClient,
 		Pricing:                      pricingLoader,
 		HarnessGateway:               harnessGateway,
+		Recorder:                     mgr.GetEventRecorderFor("sympozium-controller"),
 	}
 	// Celln execution (one-shot and enduring) is disabled unless an operator
 	// supplies the complete receiver/gateway configuration; Celln runs are then
@@ -239,7 +240,12 @@ func main() {
 	}
 	// Follow-up turns of enduring runs are served by the scoped receiver.
 	if agentRunReconciler.ScopedDispatcher != nil {
-		if err := (&controller.AgentRunTurnReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), ScopedDispatcher: agentRunReconciler.ScopedDispatcher}).SetupWithManager(mgr); err != nil {
+		if err := (&controller.AgentRunTurnReconciler{
+			Client:           mgr.GetClient(),
+			APIReader:        mgr.GetAPIReader(),
+			ScopedDispatcher: agentRunReconciler.ScopedDispatcher,
+			Recorder:         agentRunReconciler.Recorder,
+		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create AgentRunTurn controller")
 			os.Exit(1)
 		}
