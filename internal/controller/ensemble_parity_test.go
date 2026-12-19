@@ -57,6 +57,7 @@ var agentFieldsNotExpressibleByEnsemble = map[string]string{
 var agentFieldsPreservedOutOfBand = map[string]string{
 	"RuntimeRef": "runtime selection is administrator-owned rather than persona-owned",
 	"Execution":  "execution environment/lifecycle/tool defaults are administrator-owned rather than persona-owned",
+	"Identity":   "the ServiceAccount an Agent's runs use is administrator-owned: a federated cloud identity must not be dropped by a persona edit",
 }
 
 // ── the properties ────────────────────────────────────────────────────────────
@@ -77,6 +78,7 @@ func TestAgentUpdateConvergesToCreate(t *testing.T) {
 	fillStruct(t, reflect.ValueOf(&drifted.Spec).Elem(), 0)
 	wantAgent.Spec.RuntimeRef = drifted.Spec.RuntimeRef
 	wantAgent.Spec.Execution = drifted.Spec.Execution.DeepCopy()
+	wantAgent.Spec.Identity = drifted.Spec.Identity.DeepCopy()
 
 	r := newEnsembleTestReconciler(t, drifted)
 	if _, err := r.reconcileAgentConfig(context.Background(), logr.Discard(), pack, persona, 0, ""); err != nil {
@@ -124,6 +126,23 @@ func TestAgentExecutionDefaultsSurviveEnsembleReconcile(t *testing.T) {
 	got := getAgent(t, r, instanceName, existing.Namespace)
 	if got.Spec.Execution == nil || got.Spec.Execution.Backend != "celln" || got.Spec.Execution.CellnSelection == nil {
 		t.Fatalf("execution defaults lost after Ensemble reconcile: %+v", got.Spec.Execution)
+	}
+}
+
+func TestAgentIdentitySurvivesEnsembleReconcile(t *testing.T) {
+	pack, persona := convergenceFixture()
+	instanceName := agentInstanceName(pack, persona)
+	existing := (&EnsembleReconciler{}).buildAgent(pack, persona, instanceName, "")
+	existing.Spec.Identity = &sympoziumv1alpha1.AgentIdentitySpec{ServiceAccount: &sympoziumv1alpha1.AgentServiceAccountSpec{
+		Mode: sympoziumv1alpha1.ServiceAccountModePerAgent,
+	}}
+	r := newEnsembleTestReconciler(t, existing)
+	if _, err := r.reconcileAgentConfig(context.Background(), logr.Discard(), pack, persona, 0, ""); err != nil {
+		t.Fatalf("reconcileAgentConfig: %v", err)
+	}
+	got := getAgent(t, r, instanceName, existing.Namespace)
+	if !got.UsesPerAgentServiceAccount() {
+		t.Fatalf("identity lost after Ensemble reconcile: %+v", got.Spec.Identity)
 	}
 }
 

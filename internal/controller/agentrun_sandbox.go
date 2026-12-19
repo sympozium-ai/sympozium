@@ -82,7 +82,7 @@ func (r *AgentRunReconciler) reconcilePendingAgentSandbox(
 	// spec.mode check, so an agentSandbox run is always task-mode.
 	prereqs, err := r.prepareRunPrerequisites(ctx, log, span, agentRun)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.failOnIdentityRefusal(ctx, agentRun, err)
 	}
 
 	taskSidecars, requeue, err := r.prepareTaskPrerequisites(ctx, log, agentRun, prereqs.sidecars)
