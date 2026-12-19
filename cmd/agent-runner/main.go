@@ -855,43 +855,9 @@ func writeJSON(path string, v any) {
 		log.Printf("WARNING: failed to marshal JSON for %s: %v", path, err)
 		return
 	}
-	if err := writeFileAtomic(path, data, 0o644); err != nil {
+	if err := atomicWrite(path, data, 0o644); err != nil {
 		log.Printf("WARNING: failed to write %s: %v", path, err)
 	}
-}
-
-// writeFileAtomic writes data to a hidden temp file in the same directory as
-// path and renames it into place so IPC watchers never observe an empty or
-// partially written file.
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpPath, perm); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }
 
 func getEnv(key, fallback string) string {

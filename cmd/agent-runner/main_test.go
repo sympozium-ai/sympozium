@@ -197,6 +197,53 @@ func TestWriteJSON_MarshalErrorLeavesNoFiles(t *testing.T) {
 	}
 }
 
+func TestAtomicWrite_DefaultModeCustomModeAndCleanupOnError(t *testing.T) {
+	dir := t.TempDir()
+
+	defaultPath := filepath.Join(dir, "default.txt")
+	if err := atomicWrite(defaultPath, []byte("hello"), 0); err != nil {
+		t.Fatalf("atomicWrite default mode: %v", err)
+	}
+	info, err := os.Stat(defaultPath)
+	if err != nil {
+		t.Fatalf("stat default.txt: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o644 {
+		t.Errorf("default mode = %o, want 644", perm)
+	}
+
+	customPath := filepath.Join(dir, "secret.txt")
+	if err := atomicWrite(customPath, []byte("private"), 0o600); err != nil {
+		t.Fatalf("atomicWrite custom mode: %v", err)
+	}
+	info, err = os.Stat(customPath)
+	if err != nil {
+		t.Fatalf("stat secret.txt: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("custom mode = %o, want 600", perm)
+	}
+
+	// Renaming onto an existing directory must fail and leave no temp file behind.
+	targetDir := filepath.Join(dir, "existing-dir")
+	if err := os.Mkdir(targetDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := atomicWrite(targetDir, []byte("should-fail"), 0o644); err == nil {
+		t.Fatal("expected atomicWrite onto directory to fail")
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			t.Fatalf("unexpected leftover hidden temp file: %s", e.Name())
+		}
+	}
+}
+
 func TestAgentResultJSON(t *testing.T) {
 	res := agentResult{
 		Status:   "success",
