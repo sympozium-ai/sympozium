@@ -609,6 +609,78 @@ func TestCellnAgentRunReceiverRefusalEmitsOnlyMappedPublicReason(t *testing.T) {
 	}
 }
 
+func TestCellnAgentRunReceiverRefusalEventExcludesTurnOutput(t *testing.T) {
+	objs := newCellnRefusalTestObjects("one-shot", true)
+	scheme := newAgentRunTestScheme(t)
+	cl := uidAssigningClient{fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&api.AgentRun{}).
+		WithObjects(objs...).
+		Build()}
+
+	dispatcher := &cellnscoped.Dispatcher{
+		ClusterID: "test-cluster",
+		Receiver:  &cellnscoped.NativeClient{},
+		Issuer:    &cap.Issuer{},
+		Store: cellnauthority.PreparedStore{
+			Writer: cl, Reader: cl, Namespace: "sympozium-system",
+			Resolver: cellnauthority.PlatformResolver{Reader: cl},
+		},
+	}
+
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: "tenant", Name: "run"}
+	prepared, err := dispatcher.Prepare(ctx, key)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	var run api.AgentRun
+	if err := cl.Get(ctx, key, &run); err != nil {
+		t.Fatal(err)
+	}
+	run.Status.CellnScoped = &api.CellnScopedStatus{
+		PreparationName: prepared.Name,
+		PreparationUID:  string(prepared.UID),
+		ReceiverID:      "receiver-1",
+		Owner:           "node-1",
+		StartAttempted:  true,
+	}
+	if err := cl.Status().Update(ctx, &run); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := record.NewFakeRecorder(16)
+	r := &AgentRunReconciler{Client: cl, APIReader: cl, Scheme: scheme, Log: logr.Discard(), Recorder: rec}
+	turnText := "Turn refused: sensitive turn output for status only"
+	observed := cellnscoped.OperationStatus{
+		ID:     "receiver-1",
+		Owner:  "node-1",
+		Phase:  "Refused",
+		Reason: "AUTH_CAPACITY",
+		Output: turnText,
+	}
+	if _, err := r.applyScopedStatus(ctx, logr.Discard(), &run, prepared, observed); err != nil {
+		t.Fatal(err)
+	}
+
+	var got api.AgentRun
+	if err := cl.Get(ctx, key, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.Status.Error, turnText) {
+		t.Fatalf("expected run status.error to retain bounded turn text %q, got %q", turnText, got.Status.Error)
+	}
+
+	events := drainEvents(rec)
+	wantEvent := "Warning AUTH_CAPACITY " + scopedFailureSummary("Refused", "AUTH_CAPACITY")
+	if len(events) != 1 || events[0] != wantEvent {
+		t.Fatalf("expected event %q, got %v", wantEvent, events)
+	}
+	if strings.Contains(events[0], "Turn refused") || strings.Contains(events[0], "sensitive turn output") {
+		t.Fatalf("turn output leaked into Event: %q", events[0])
+	}
+}
+
 func TestCellnAgentRunTurnRevalidateAdmissionRefusalEmitsOnceAcrossRequeues(t *testing.T) {
 	objs := newCellnRefusalTestObjects("enduring", true)
 	scheme := newAgentRunTestScheme(t)
@@ -741,5 +813,30 @@ func TestCellnAgentRunTurnRevalidateAdmissionRefusalEmitsOnceAcrossRequeues(t *t
 	}
 	if extra := drainEvents(rec); len(extra) != 0 {
 		t.Fatalf("expected no duplicate events on requeue, got %v", extra)
+	}
+
+	// Persisted condition records the refusal reason so a fresh reconciler
+	// after controller restart does not emit a duplicate Event.
+	var persisted api.AgentRunTurn
+	if err := cl.Get(ctx, turnKey, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(persisted.Status.Conditions, "CellnTurnComplete")
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "AuthorityChangedBeforeAdmission" ||
+		!strings.HasPrefix(cond.Message, cellnauthority.ReasonPolicyWithdrawn+":") {
+		t.Fatalf("expected persisted refusal condition on turn, got %#v", cond)
+	}
+
+	restarted := &AgentRunTurnReconciler{
+		Client:           cl,
+		APIReader:        cl,
+		ScopedDispatcher: dispatcher,
+		Recorder:         rec,
+	}
+	if _, err := restarted.Reconcile(ctx, ctrl.Request{NamespacedName: turnKey}); err != nil {
+		t.Fatal(err)
+	}
+	if extra := drainEvents(rec); len(extra) != 0 {
+		t.Fatalf("expected no duplicate events after controller restart, got %v", extra)
 	}
 }

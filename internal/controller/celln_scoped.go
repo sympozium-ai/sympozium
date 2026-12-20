@@ -635,14 +635,15 @@ func (r *AgentRunReconciler) applyScopedStatus(ctx context.Context, log logr.Log
 			// failed turn's own text is the tenant's: the owner committed it as
 			// the turn's answer, so it says why (a tool budget, a refused call,
 			// a model error) where the native reason only says "Failed".
-			current.Status.Phase, current.Status.Error = api.AgentRunPhaseFailed, scopedFailureSummary(observed.Phase, observed.Reason)
+			summary := scopedFailureSummary(observed.Phase, observed.Reason)
+			current.Status.Phase, current.Status.Error = api.AgentRunPhaseFailed, summary
 			if strings.HasPrefix(observed.Output, "Turn failed") || strings.HasPrefix(observed.Output, "Turn refused") {
 				current.Status.Error += ": " + boundedTurnFailure(observed.Output)
 			}
 			if observed.Phase == "Refused" {
-				if code, _, found := strings.Cut(current.Status.Error, ":"); found && strings.HasPrefix(code, "AUTH_") {
+				if code, _, found := strings.Cut(summary, ":"); found && strings.HasPrefix(code, "AUTH_") {
 					emittedRefusalReason = code
-					emittedRefusalMessage = current.Status.Error
+					emittedRefusalMessage = summary
 				}
 			}
 		}

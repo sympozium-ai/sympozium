@@ -174,16 +174,20 @@ func (r *AgentRunTurnReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	s := turn.Status.CellnScoped
 	if !s.StartAttempted {
 		if err := r.ScopedDispatcher.RevalidateAdmission(ctx, prepared); err != nil {
-			res, uncertainErr := r.turnUncertain(ctx, &turn, "AuthorityChangedBeforeAdmission", err)
-			if uncertainErr == nil {
-				if reason := cellnauthority.PlatformReason(err); reason != "" {
-					message := reason + ": the turn's authority changed before admission; no native operation was started."
-					r.emitTurnRefusalEvent(&turn, parent, reason, message)
-				} else if cellnscoped.IsUnsupported(err) {
-					const reason = "AUTH_PROTOCOL_UNSUPPORTED"
-					const message = reason + ": the native backend does not advertise the required scoped artifact contract; no fallback was submitted"
-					r.emitTurnRefusalEvent(&turn, parent, reason, message)
-				}
+			var condReason, refusalReason, refusalMessage string
+			if reason := cellnauthority.PlatformReason(err); reason != "" {
+				condReason = "AuthorityChangedBeforeAdmission"
+				refusalReason = reason
+				refusalMessage = reason + ": the turn's authority changed before admission; no native operation was started."
+			} else if cellnscoped.IsUnsupported(err) {
+				condReason = "Unsupported"
+				refusalReason = "AUTH_PROTOCOL_UNSUPPORTED"
+				refusalMessage = refusalReason + ": the native backend does not advertise the required scoped artifact contract; no fallback was submitted"
+			}
+			alreadyRecorded := refusalReason != "" && conditionHasRefusalReason(turn.Status.Conditions, "CellnTurnComplete", condReason, refusalReason)
+			res, uncertainErr := r.turnUncertainWithMessage(ctx, &turn, "AuthorityChangedBeforeAdmission", refusalMessage, err)
+			if uncertainErr == nil && refusalReason != "" && !alreadyRecorded {
+				r.emitTurnRefusalEvent(&turn, parent, refusalReason, refusalMessage)
 			}
 			return res, uncertainErr
 		}
@@ -538,13 +542,19 @@ func (r *AgentRunTurnReconciler) updateTurnStatus(ctx context.Context, turn *api
 	})
 }
 
+const defaultTurnObservationMessage = "Waiting for the original scoped turn owner; refusal or uncertainty cannot create replacement work."
+
 func (r *AgentRunTurnReconciler) turnUncertain(ctx context.Context, turn *api.AgentRunTurn, reason string, cause error) (ctrl.Result, error) {
+	return r.turnUncertainWithMessage(ctx, turn, reason, "", cause)
+}
+
+func (r *AgentRunTurnReconciler) turnUncertainWithMessage(ctx context.Context, turn *api.AgentRunTurn, reason, message string, cause error) (ctrl.Result, error) {
 	if cellnscoped.IsUnsupported(cause) {
 		reason = "Unsupported"
 	} else if cellnscoped.IsReceiverMisconfigured(cause) {
 		reason = "ReceiverUnavailable"
 	}
-	if err := r.recordTurnObservationReason(ctx, turn, reason); err != nil {
+	if err := r.recordTurnObservation(ctx, turn, reason, message); err != nil {
 		return ctrl.Result{}, err
 	}
 	ctrl.LoggerFrom(ctx).Info("Scoped turn outcome requires reconciliation", "turn", client.ObjectKeyFromObject(turn), "reason", reason, "cause", cause.Error())
@@ -552,6 +562,10 @@ func (r *AgentRunTurnReconciler) turnUncertain(ctx context.Context, turn *api.Ag
 }
 
 func (r *AgentRunTurnReconciler) recordTurnObservationReason(ctx context.Context, observed *api.AgentRunTurn, reason string) error {
+	return r.recordTurnObservation(ctx, observed, reason, "")
+}
+
+func (r *AgentRunTurnReconciler) recordTurnObservation(ctx context.Context, observed *api.AgentRunTurn, reason, message string) error {
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
@@ -564,7 +578,10 @@ func (r *AgentRunTurnReconciler) recordTurnObservationReason(ctx context.Context
 		return nil
 	}
 	before := fresh.DeepCopy()
-	condition := metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionFalse, Reason: reason, Message: "Waiting for the original scoped turn owner; refusal or uncertainty cannot create replacement work.", ObservedGeneration: fresh.Generation}
+	if message == "" {
+		message = defaultTurnObservationMessage
+	}
+	condition := metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionFalse, Reason: reason, Message: message, ObservedGeneration: fresh.Generation}
 	if fresh.Status.CellnScoped != nil && slices.Contains([]string{"Succeeded", "Failed", "Refused", "Cancelled"}, fresh.Status.CellnScoped.NativePhase) {
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, "Committed", "The original scoped turn owner returned a terminal correlated result."
 	}
