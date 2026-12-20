@@ -4,6 +4,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"strings"
@@ -21,8 +22,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	sympoziumv1alpha1 "github.com/sympozium-ai/sympozium/api/v1alpha1"
 	"github.com/sympozium-ai/sympozium/internal/sessionkey"
@@ -75,6 +80,14 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 			if err := r.cleanupChannelDeployments(ctx, &instance); err != nil {
 				return ctrl.Result{}, err
 			}
+			// Cluster-scoped RBAC for the shared identity has no owner
+			// reference to garbage-collect it by. This does not wait on the
+			// account still being there: a namespace deletion can remove the
+			// account first, and the ClusterRoleBinding left behind would
+			// name the account of an Agent recreated under the same name.
+			if err := cleanupAgentIdentity(ctx, r.Client, &instance); err != nil {
+				return ctrl.Result{}, err
+			}
 			if err := r.cleanupMemoryConfigMap(ctx, &instance); err != nil {
 				log.Error(err, "failed to cleanup memory ConfigMap")
 			}
@@ -106,6 +119,35 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// Capture status baseline before any status mutations so the merge patch
 	// includes every field we touch (channels, phase, active-agent count).
 	statusBase := instance.DeepCopy()
+
+	// A PerAgent Agent's shared account and its RBAC follow the Agent, here and
+	// not only when a run starts: the account loses a grant as soon as the
+	// Agent, its policy or one of its SkillPacks drops it. An Agent that left
+	// PerAgent mode no longer owns a shared identity: drop the account and its
+	// RBAC so neither outlives the opt-in.
+	if instance.UsesPerAgentServiceAccount() {
+		if err := r.reconcileIdentity(ctx, &instance); err != nil {
+			// A refusal (a name someone else holds, a rule the restricted
+			// class cannot carry) needs the user, not a retry; the Agent's
+			// runs fail with the same message.
+			var refusal *identityRefusal
+			if !stderrors.As(err, &refusal) {
+				return ctrl.Result{}, err
+			}
+			log.Error(err, "cannot reconcile the Agent's shared ServiceAccount")
+		}
+	} else {
+		owns, err := hasAgentIdentity(ctx, r.Client, &instance)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if owns {
+			log.Info("Agent no longer uses a PerAgent ServiceAccount; removing its shared identity")
+			if err := cleanupAgentIdentity(ctx, r.Client, &instance); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
 
 	// Reconcile channel deployments
 	if err := r.reconcileChannels(ctx, &instance); err != nil {
@@ -1207,11 +1249,61 @@ func (r *AgentReconciler) ensureWebEndpointAgentRun(ctx context.Context, instanc
 	return nil
 }
 
+// reconcileIdentity reconciles a PerAgent Agent's shared account and RBAC for
+// the trust class its policy puts it in now.
+func (r *AgentReconciler) reconcileIdentity(ctx context.Context, instance *sympoziumv1alpha1.Agent) error {
+	trusted, err := agentAllowsSkillSecretAccess(ctx, r.Client, instance)
+	if err != nil {
+		return err
+	}
+	return r.agentIdentity().reconcile(ctx, instance, trusted)
+}
+
+// perAgentAgentsUsing maps a SympoziumPolicy or SkillPack to the PerAgent
+// Agents whose shared account takes its permissions from it.
+func (r *AgentReconciler) perAgentAgentsUsing(ctx context.Context, obj client.Object) []reconcile.Request {
+	_, isSkillPack := obj.(*sympoziumv1alpha1.SkillPack)
+	var opts []client.ListOption
+	// A SkillPack in the system namespace serves Agents in every namespace.
+	if !isSkillPack || obj.GetNamespace() != systemNamespace {
+		opts = append(opts, client.InNamespace(obj.GetNamespace()))
+	}
+	var agents sympoziumv1alpha1.AgentList
+	if err := r.List(ctx, &agents, opts...); err != nil {
+		r.Log.Error(err, "listing Agents to reconcile their shared ServiceAccounts", "changed", client.ObjectKeyFromObject(obj))
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range agents.Items {
+		agent := &agents.Items[i]
+		if !agent.UsesPerAgentServiceAccount() {
+			continue
+		}
+		uses := agent.Spec.PolicyRef == obj.GetName()
+		if isSkillPack {
+			uses = false
+			for _, skill := range agent.Spec.Skills {
+				if strings.TrimPrefix(skill.SkillPackRef, "skillpack-") == obj.GetName() {
+					uses = true
+					break
+				}
+			}
+		}
+		if uses {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(agent)})
+		}
+	}
+	return requests
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *AgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	specChanged := builder.WithPredicates(predicate.GenerationChangedPredicate{})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sympoziumv1alpha1.Agent{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
+		Watches(&sympoziumv1alpha1.SympoziumPolicy{}, handler.EnqueueRequestsFromMapFunc(r.perAgentAgentsUsing), specChanged).
+		Watches(&sympoziumv1alpha1.SkillPack{}, handler.EnqueueRequestsFromMapFunc(r.perAgentAgentsUsing), specChanged).
 		Complete(r)
 }

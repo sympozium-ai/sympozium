@@ -21,7 +21,9 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   # Annotation template only. AgentRun pods use unique sympozium-run-* accounts
-  # that copy workload-identity annotations from this object.
+  # (or an Agent's own sympozium-agent-* account when it opts in with
+  # spec.identity.serviceAccount.mode: PerAgent) that copy workload-identity
+  # annotations from this object.
   name: sympozium-agent
   namespace: {{ include "sympozium.namespace" . }}
   labels:

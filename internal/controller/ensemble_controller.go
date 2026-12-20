@@ -313,12 +313,14 @@ func (r *EnsembleReconciler) reconcileAgentConfig(
 		// existing Agents with no change here — the field-by-field form had to be
 		// extended for each one and drifted behind buildAgent (see #264).
 		//
-		// Runtime selection and execution defaults are administrator-owned rather
-		// than persona-owned, so retain those out-of-band fields while converging
-		// every Ensemble-owned field to buildAgent's desired spec.
+		// Runtime selection, execution defaults and the ServiceAccount identity
+		// are administrator-owned rather than persona-owned, so retain those
+		// out-of-band fields while converging every Ensemble-owned field to
+		// buildAgent's desired spec.
 		desired := r.buildAgent(pack, persona, instanceName, modelEndpoint)
 		desired.Spec.RuntimeRef = existingInst.Spec.RuntimeRef
 		desired.Spec.Execution = existingInst.Spec.Execution.DeepCopy()
+		desired.Spec.Identity = existingInst.Spec.Identity.DeepCopy()
 
 		needsUpdate := false
 		specDrifted := !reflect.DeepEqual(existingInst.Spec, desired.Spec)
