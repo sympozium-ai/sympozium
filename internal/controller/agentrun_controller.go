@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -206,6 +207,11 @@ type AgentRunReconciler struct {
 	Pricing *pricing.Loader
 	// HarnessGateway is nil unless the chart deploys the harness gateway.
 	HarnessGateway *HarnessGatewayConfig
+
+	// Recorder emits Kubernetes Events on AgentRuns (e.g. pre-admission refusals).
+	// Optional — nil in tests that do not inspect Kubernetes Events.
+	Recorder      record.EventRecorder
+	refusalEvents refusalEventTracker
 }
 
 const imageRegistry = "ghcr.io/sympozium-ai/sympozium"

@@ -16,6 +16,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,6 +34,8 @@ type AgentRunTurnReconciler struct {
 	client.Client
 	APIReader        client.Reader
 	ScopedDispatcher *cellnscoped.Dispatcher
+	Recorder         record.EventRecorder
+	refusalEvents    refusalEventTracker
 }
 
 // +kubebuilder:rbac:groups=sympozium.ai,resources=agentrunturns,verbs=get;list;watch;update;patch
@@ -135,12 +138,14 @@ func (r *AgentRunTurnReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				// conversation was admitted under) is final: nothing native
 				// started, and retrying would wait forever. The conversation
 				// itself stays as it is; the caller starts a new one.
+				message := reason + ": the turn's authority no longer matches the conversation's admitted authority; no native operation was started. Start a new conversation."
 				if err := r.updateTurnStatus(ctx, &turn, func(current *api.AgentRunTurn) error {
-					meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionTrue, Reason: "RefusedBeforeAdmission", Message: reason + ": the turn's authority no longer matches the conversation's admitted authority; no native operation was started. Start a new conversation.", ObservedGeneration: current.Generation})
+					meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionTrue, Reason: "RefusedBeforeAdmission", Message: message, ObservedGeneration: current.Generation})
 					return nil
 				}); err != nil {
 					return ctrl.Result{}, err
 				}
+				r.emitTurnRefusalEvent(&turn, parent, reason, message)
 				return r.removeTurnFinalizer(ctx, &turn)
 			}
 			return r.turnUncertain(ctx, &turn, "PreparationUnconfirmed", err)
@@ -169,7 +174,22 @@ func (r *AgentRunTurnReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	s := turn.Status.CellnScoped
 	if !s.StartAttempted {
 		if err := r.ScopedDispatcher.RevalidateAdmission(ctx, prepared); err != nil {
-			return r.turnUncertain(ctx, &turn, "AuthorityChangedBeforeAdmission", err)
+			var condReason, refusalReason, refusalMessage string
+			if reason := cellnauthority.PlatformReason(err); reason != "" {
+				condReason = "AuthorityChangedBeforeAdmission"
+				refusalReason = reason
+				refusalMessage = reason + ": the turn's authority changed before admission; no native operation was started."
+			} else if cellnscoped.IsUnsupported(err) {
+				condReason = "Unsupported"
+				refusalReason = "AUTH_PROTOCOL_UNSUPPORTED"
+				refusalMessage = refusalReason + ": the native backend does not advertise the required scoped artifact contract; no fallback was submitted"
+			}
+			alreadyRecorded := refusalReason != "" && conditionHasRefusalReason(turn.Status.Conditions, "CellnTurnComplete", condReason, refusalReason)
+			res, uncertainErr := r.turnUncertainWithMessage(ctx, &turn, "AuthorityChangedBeforeAdmission", refusalMessage, err)
+			if uncertainErr == nil && refusalReason != "" && !alreadyRecorded {
+				r.emitTurnRefusalEvent(&turn, parent, refusalReason, refusalMessage)
+			}
+			return res, uncertainErr
 		}
 	}
 	if s.ReceiverID == "" {
@@ -215,12 +235,14 @@ func (r *AgentRunTurnReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		if err := r.ScopedDispatcher.RegisterGateway(ctx, final, decision, execution); err != nil {
 			var refusal *cellnscoped.HTTPError
 			if errors.As(err, &refusal) && refusal.Status == 429 && refusal.Reason == modelbudget.ReasonExhausted {
+				message := "AUTH_BUDGET_EXHAUSTED: the original parent allowance refused this unstarted turn. Exact native and gateway registration fences are required before cleanup is confirmed."
 				if err := r.updateTurnStatus(ctx, &turn, func(current *api.AgentRunTurn) error {
-					meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionTrue, Reason: "BudgetExhausted", Message: "AUTH_BUDGET_EXHAUSTED: the original parent allowance refused this unstarted turn. Exact native and gateway registration fences are required before cleanup is confirmed.", ObservedGeneration: current.Generation})
+					meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionTrue, Reason: "BudgetExhausted", Message: message, ObservedGeneration: current.Generation})
 					return nil
 				}); err != nil {
 					return ctrl.Result{}, err
 				}
+				r.emitTurnRefusalEvent(&turn, parent, modelbudget.ReasonExhausted, message)
 				return ctrl.Result{Requeue: true}, nil
 			}
 			return r.turnUncertain(ctx, &turn, "GatewayRegistrationUnconfirmed", err)
@@ -520,13 +542,19 @@ func (r *AgentRunTurnReconciler) updateTurnStatus(ctx context.Context, turn *api
 	})
 }
 
+const defaultTurnObservationMessage = "Waiting for the original scoped turn owner; refusal or uncertainty cannot create replacement work."
+
 func (r *AgentRunTurnReconciler) turnUncertain(ctx context.Context, turn *api.AgentRunTurn, reason string, cause error) (ctrl.Result, error) {
+	return r.turnUncertainWithMessage(ctx, turn, reason, "", cause)
+}
+
+func (r *AgentRunTurnReconciler) turnUncertainWithMessage(ctx context.Context, turn *api.AgentRunTurn, reason, message string, cause error) (ctrl.Result, error) {
 	if cellnscoped.IsUnsupported(cause) {
 		reason = "Unsupported"
 	} else if cellnscoped.IsReceiverMisconfigured(cause) {
 		reason = "ReceiverUnavailable"
 	}
-	if err := r.recordTurnObservationReason(ctx, turn, reason); err != nil {
+	if err := r.recordTurnObservation(ctx, turn, reason, message); err != nil {
 		return ctrl.Result{}, err
 	}
 	ctrl.LoggerFrom(ctx).Info("Scoped turn outcome requires reconciliation", "turn", client.ObjectKeyFromObject(turn), "reason", reason, "cause", cause.Error())
@@ -534,6 +562,10 @@ func (r *AgentRunTurnReconciler) turnUncertain(ctx context.Context, turn *api.Ag
 }
 
 func (r *AgentRunTurnReconciler) recordTurnObservationReason(ctx context.Context, observed *api.AgentRunTurn, reason string) error {
+	return r.recordTurnObservation(ctx, observed, reason, "")
+}
+
+func (r *AgentRunTurnReconciler) recordTurnObservation(ctx context.Context, observed *api.AgentRunTurn, reason, message string) error {
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
@@ -546,7 +578,10 @@ func (r *AgentRunTurnReconciler) recordTurnObservationReason(ctx context.Context
 		return nil
 	}
 	before := fresh.DeepCopy()
-	condition := metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionFalse, Reason: reason, Message: "Waiting for the original scoped turn owner; refusal or uncertainty cannot create replacement work.", ObservedGeneration: fresh.Generation}
+	if message == "" {
+		message = defaultTurnObservationMessage
+	}
+	condition := metav1.Condition{Type: "CellnTurnComplete", Status: metav1.ConditionFalse, Reason: reason, Message: message, ObservedGeneration: fresh.Generation}
 	if fresh.Status.CellnScoped != nil && slices.Contains([]string{"Succeeded", "Failed", "Refused", "Cancelled"}, fresh.Status.CellnScoped.NativePhase) {
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, "Committed", "The original scoped turn owner returned a terminal correlated result."
 	}

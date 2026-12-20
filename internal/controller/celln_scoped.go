@@ -226,7 +226,11 @@ func (r *AgentRunReconciler) reconcilePendingScoped(ctx context.Context, log log
 			if err := r.scopedProgress(ctx, run, metav1.ConditionFalse, "AdmissionRefused", message); err != nil {
 				return ctrl.Result{}, err
 			}
-			return ctrl.Result{}, r.failRun(ctx, run, message)
+			if err := r.failRun(ctx, run, message); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.emitRefusalEvent(run, reason, message)
+			return ctrl.Result{}, nil
 		}
 		return r.scopedUncertain(ctx, run, "PreparationUnconfirmed", err)
 	}
@@ -270,7 +274,21 @@ func (r *AgentRunReconciler) reconcilePendingScoped(ctx context.Context, log log
 			step("revalidate authority", began)
 		}
 		if err != nil {
-			return ctrl.Result{}, r.failRun(ctx, run, "Scoped authority changed before admission; no replacement execution was submitted")
+			reason := cellnauthority.PlatformReason(err)
+			if reason == "" && cellnscoped.IsUnsupported(err) {
+				reason = "AUTH_PROTOCOL_UNSUPPORTED"
+			}
+			message := "Scoped authority changed before admission; no replacement execution was submitted"
+			if reason != "" {
+				message = reason + ": " + message
+			}
+			if failErr := r.failRun(ctx, run, message); failErr != nil {
+				return ctrl.Result{}, failErr
+			}
+			if reason != "" {
+				r.emitRefusalEvent(run, reason, message)
+			}
+			return ctrl.Result{}, nil
 		}
 	}
 
@@ -407,8 +425,14 @@ func (r *AgentRunReconciler) scopedUncertain(ctx context.Context, run *api.Agent
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	if cellnscoped.IsUnsupported(cause) {
-		if err := r.scopedProgress(ctx, run, metav1.ConditionFalse, "Unsupported", "AUTH_PROTOCOL_UNSUPPORTED: the native backend does not advertise the required scoped artifact contract; no fallback was submitted"); err != nil {
+		const reason = "AUTH_PROTOCOL_UNSUPPORTED"
+		const message = reason + ": the native backend does not advertise the required scoped artifact contract; no fallback was submitted"
+		alreadyRecorded := conditionHasRefusalReason(run.Status.Conditions, "CellnScopedExecution", "Unsupported", reason)
+		if err := r.scopedProgress(ctx, run, metav1.ConditionFalse, "Unsupported", message); err != nil {
 			return ctrl.Result{}, err
+		}
+		if !alreadyRecorded {
+			r.emitRefusalEvent(run, reason, message)
 		}
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
@@ -593,7 +617,9 @@ func (r *AgentRunReconciler) applyScopedStatus(ctx context.Context, log logr.Log
 	if observed.Phase == "Succeeded" && observed.ReceiptDigest == "" {
 		return ctrl.Result{}, errors.New("scoped success lacks a receipt digest")
 	}
+	var emittedRefusalReason, emittedRefusalMessage string
 	if err := r.updateStatusWithRetry(ctx, run, func(current *api.AgentRun) {
+		emittedRefusalReason, emittedRefusalMessage = "", ""
 		if current.Status.Phase == api.AgentRunPhaseSucceeded || current.Status.Phase == api.AgentRunPhaseFailed {
 			// A reconcile that read a stale cache after another ended this run
 			// must not re-end it: the owner's later record (a stopped parent
@@ -609,14 +635,24 @@ func (r *AgentRunReconciler) applyScopedStatus(ctx context.Context, log logr.Log
 			// failed turn's own text is the tenant's: the owner committed it as
 			// the turn's answer, so it says why (a tool budget, a refused call,
 			// a model error) where the native reason only says "Failed".
-			current.Status.Phase, current.Status.Error = api.AgentRunPhaseFailed, scopedFailureSummary(observed.Phase, observed.Reason)
+			summary := scopedFailureSummary(observed.Phase, observed.Reason)
+			current.Status.Phase, current.Status.Error = api.AgentRunPhaseFailed, summary
 			if strings.HasPrefix(observed.Output, "Turn failed") || strings.HasPrefix(observed.Output, "Turn refused") {
 				current.Status.Error += ": " + boundedTurnFailure(observed.Output)
+			}
+			if observed.Phase == "Refused" {
+				if code, _, found := strings.Cut(summary, ":"); found && strings.HasPrefix(code, "AUTH_") {
+					emittedRefusalReason = code
+					emittedRefusalMessage = summary
+				}
 			}
 		}
 		meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "CellnScopedExecution", Status: metav1.ConditionTrue, Reason: "TerminalOwnerRecordObserved", Message: "The original prepared owner returned a terminal record; cleanup confirmation is pending", ObservedGeneration: current.Generation})
 	}); err != nil {
 		return ctrl.Result{}, err
+	}
+	if emittedRefusalReason != "" {
+		r.emitRefusalEvent(run, emittedRefusalReason, emittedRefusalMessage)
 	}
 	log.Info("Scoped Celln execution reached terminal owner record", "phase", observed.Phase)
 	return ctrl.Result{Requeue: true}, nil
