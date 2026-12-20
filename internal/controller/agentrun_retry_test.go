@@ -151,6 +151,7 @@ func TestResolveGate_RetryCreatesSuccessor(t *testing.T) {
 	run.Annotations["otel.dev/traceparent"] = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 	run.Annotations["sympozium.ai/reply-channel"] = "slack"
 	run.Annotations["sympozium.ai/reply-chat-id"] = "C123"
+	run.Annotations["sympozium.ai/reply-instance"] = "crew-lead"
 	run.Labels["sympozium.ai/source"] = "channel"
 
 	r, bus := retryReconciler(t, run)
@@ -187,6 +188,7 @@ func TestResolveGate_RetryCreatesSuccessor(t *testing.T) {
 	// A Slack-triggered chain must keep its reply address, or it goes silent.
 	if successor.Annotations["sympozium.ai/reply-channel"] != "slack" ||
 		successor.Annotations["sympozium.ai/reply-chat-id"] != "C123" ||
+		successor.Annotations["sympozium.ai/reply-instance"] != "crew-lead" ||
 		successor.Labels["sympozium.ai/source"] != "channel" {
 		t.Errorf("successor lost channel provenance: labels=%v annotations=%v", successor.Labels, successor.Annotations)
 	}

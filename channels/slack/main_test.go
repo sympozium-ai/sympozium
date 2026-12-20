@@ -191,3 +191,85 @@ func TestSendMessage_ThreadRoutingUnchangedWithAttribution(t *testing.T) {
 		t.Errorf("username = %v", payload["username"])
 	}
 }
+
+func TestSendMessage_RetriesWithoutAttributionOnNotAllowedTokenType(t *testing.T) {
+	var bodies [][]byte
+	sc := newTestSlackChannel(func(req *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(req.Body)
+		bodies = append(bodies, body)
+		if len(bodies) == 1 {
+			return jsonResponse(`{"ok":false,"error":"not_allowed_token_type"}`), nil
+		}
+		return jsonResponse(`{"ok":true}`), nil
+	})
+
+	err := sc.sendMessage(context.Background(), channel.OutboundMessage{
+		Channel:   "slack",
+		ChatID:    "C123",
+		ThreadID:  "1700000000.000100",
+		Text:      "hi",
+		Username:  "Researcher",
+		IconEmoji: ":mag:",
+	})
+	if err != nil {
+		t.Fatalf("sendMessage: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("requests = %d, want 2", len(bodies))
+	}
+
+	var second map[string]interface{}
+	if err := json.Unmarshal(bodies[1], &second); err != nil {
+		t.Fatalf("decode retry body: %v", err)
+	}
+	for _, key := range []string{"username", "icon_url", "icon_emoji"} {
+		if _, ok := second[key]; ok {
+			t.Errorf("%s present on retry: %v", key, second[key])
+		}
+	}
+	if second["channel"] != "C123" || second["text"] != "hi" || second["thread_ts"] != "1700000000.000100" {
+		t.Errorf("retry payload = %+v", second)
+	}
+}
+
+func TestSendMessage_CachesAttributionFallbackAfterUnsupportedError(t *testing.T) {
+	var bodies [][]byte
+	sc := newTestSlackChannel(func(req *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(req.Body)
+		bodies = append(bodies, body)
+		var payload map[string]interface{}
+		_ = json.Unmarshal(body, &payload)
+		if _, hasUser := payload["username"]; hasUser {
+			return jsonResponse(`{"ok":false,"error":"missing_scope"}`), nil
+		}
+		return jsonResponse(`{"ok":true}`), nil
+	})
+
+	msg := channel.OutboundMessage{
+		Channel:  "slack",
+		ChatID:   "C123",
+		Text:     "first",
+		Username: "Researcher",
+	}
+	if err := sc.sendMessage(context.Background(), msg); err != nil {
+		t.Fatalf("first sendMessage: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("requests after first send = %d, want 2", len(bodies))
+	}
+
+	msg.Text = "second"
+	if err := sc.sendMessage(context.Background(), msg); err != nil {
+		t.Fatalf("second sendMessage: %v", err)
+	}
+	if len(bodies) != 3 {
+		t.Fatalf("requests after second send = %d, want 3 (cached fallback should avoid retry)", len(bodies))
+	}
+	var third map[string]interface{}
+	if err := json.Unmarshal(bodies[2], &third); err != nil {
+		t.Fatalf("decode third body: %v", err)
+	}
+	if _, ok := third["username"]; ok {
+		t.Errorf("cached fallback still sent username: %+v", third)
+	}
+}

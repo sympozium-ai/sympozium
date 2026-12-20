@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,16 +49,17 @@ var slackTracer = otel.Tracer("sympozium.ai/channel-slack")
 // SlackChannel implements the Slack channel using Socket Mode or the Events API.
 type SlackChannel struct {
 	channel.BaseChannel
-	BotToken      string
-	AppToken      string // xapp-... token for Socket Mode (optional)
-	SigningSecret string // Slack signing secret; required to verify Events API requests
-	BotID         string // resolved at startup via auth.test, used for @-mention detection
-	log           logr.Logger
-	client        *http.Client
-	healthy       bool
-	mu            sync.RWMutex
-	cfg           *slackConfig
-	threads       *threadEngagement
+	BotToken               string
+	AppToken               string // xapp-... token for Socket Mode (optional)
+	SigningSecret          string // Slack signing secret; required to verify Events API requests
+	BotID                  string // resolved at startup via auth.test, used for @-mention detection
+	log                    logr.Logger
+	client                 *http.Client
+	healthy                bool
+	mu                     sync.RWMutex
+	cfg                    *slackConfig
+	threads                *threadEngagement
+	attributionUnsupported atomic.Bool
 }
 
 func main() {
@@ -665,24 +667,29 @@ func (sc *SlackChannel) sendMessage(ctx context.Context, msg channel.OutboundMes
 	}
 	// Per-message sender attribution: a single Slack bot can post as distinct
 	// per-agent identities via username + icon (requires chat:write.customize).
-	if msg.Username != "" {
-		payload["username"] = msg.Username
-	}
-	if msg.IconURL != "" {
-		payload["icon_url"] = msg.IconURL
-	} else if msg.IconEmoji != "" {
-		payload["icon_emoji"] = msg.IconEmoji
+	sentAttribution := false
+	if !sc.attributionUnsupported.Load() && hasSlackAttribution(msg) {
+		sentAttribution = true
+		if msg.Username != "" {
+			payload["username"] = msg.Username
+		}
+		if msg.IconURL != "" {
+			payload["icon_url"] = msg.IconURL
+		} else if msg.IconEmoji != "" {
+			payload["icon_emoji"] = msg.IconEmoji
+		}
 	}
 	err := sc.callSlackAPI(ctx, endpoint, payload)
 	if err == nil {
 		return nil
 	}
-	if isSlackError(err, "missing_scope") && hasSlackAttribution(msg) {
+	if sentAttribution && (isSlackError(err, "missing_scope") || isSlackError(err, "not_allowed_token_type")) {
+		sc.attributionUnsupported.Store(true)
 		delete(payload, "username")
 		delete(payload, "icon_url")
 		delete(payload, "icon_emoji")
-		sc.log.Info("Slack sender attribution dropped; workspace is missing chat:write.customize",
-			"chatId", msg.ChatID, "threadId", msg.ThreadID)
+		sc.log.Info("Slack sender attribution dropped; token cannot customize username/icon (cached for subsequent sends)",
+			"chatId", msg.ChatID, "threadId", msg.ThreadID, "error", err.Error())
 		return sc.callSlackAPI(ctx, endpoint, payload)
 	}
 	return err

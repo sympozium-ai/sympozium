@@ -65,7 +65,9 @@ spec:
               and optionally seeds memory for each persona.
             properties:
               agentConfigs:
-                description: Personas is the list of agent personas in this ensemble.
+                description: |-
+                  Personas is the list of agent personas in this ensemble.
+                  At most one agent config may set channelReceiver: true (rejected at admission).
                 items:
                   description: AgentConfigSpec defines a single agent configuration
                     within an Ensemble.
@@ -121,6 +123,16 @@ spec:
                         spec.channelConfigs value for that channel type, so one agent config can
                         use a different bot token from the rest of the ensemble.
                       type: object
+                    channelReceiver:
+                      description: |-
+                        ChannelReceiver designates this agent configuration as the default receiver
+                        for inbound channel messages sent to the Ensemble. At most one agent
+                        configuration per Ensemble may set this to true; applying an Ensemble with
+                        more than one channelReceiver is rejected at admission by CEL validation.
+                        When no agent configuration sets ChannelReceiver, inbound messages fall
+                        back to the first persona bound to that channel while preserving per-persona
+                        AllowedChats and ChannelConfigs isolation.
+                      type: boolean
                     channelTriggers:
                       additionalProperties:
                         description: |-
@@ -920,6 +932,11 @@ spec:
                   - systemPrompt
                   type: object
                 type: array
+                x-kubernetes-validations:
+                - message: 'at most one agentConfig in an Ensemble may set channelReceiver:
+                    true'
+                  rule: self.filter(c, has(c.channelReceiver) && c.channelReceiver).size()
+                    <= 1
               agentSandbox:
                 description: |-
                   AgentSandbox configures the Kubernetes Agent Sandbox (CRD) execution backend

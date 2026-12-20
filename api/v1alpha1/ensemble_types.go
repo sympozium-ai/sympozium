@@ -30,6 +30,8 @@ type EnsembleSpec struct {
 	Version string `json:"version,omitempty"`
 
 	// Personas is the list of agent personas in this ensemble.
+	// At most one agent config may set channelReceiver: true (rejected at admission).
+	// +kubebuilder:validation:XValidation:rule="self.filter(c, has(c.channelReceiver) && c.channelReceiver).size() <= 1",message="at most one agentConfig in an Ensemble may set channelReceiver: true"
 	AgentConfigs []AgentConfigSpec `json:"agentConfigs"`
 
 	// AuthRefs references secrets containing AI provider credentials.
@@ -260,6 +262,16 @@ type AgentConfigSpec struct {
 	// Users can modify channel bindings later via the TUI edit modal.
 	// +optional
 	Channels []string `json:"channels,omitempty"`
+
+	// ChannelReceiver designates this agent configuration as the default receiver
+	// for inbound channel messages sent to the Ensemble. At most one agent
+	// configuration per Ensemble may set this to true; applying an Ensemble with
+	// more than one channelReceiver is rejected at admission by CEL validation.
+	// When no agent configuration sets ChannelReceiver, inbound messages fall
+	// back to the first persona bound to that channel while preserving per-persona
+	// AllowedChats and ChannelConfigs isolation.
+	// +optional
+	ChannelReceiver bool `json:"channelReceiver,omitempty"`
 
 	// WebEndpoint configures the web endpoint for this agent configuration.
 	// +optional

@@ -1,0 +1,46 @@
+---
+# Example Ensemble with a designated channel receiver and @mention routing.
+# Apply: kubectl apply -f ensemble-channel-routing.yaml
+apiVersion: sympozium.ai/v1alpha1
+kind: Ensemble
+metadata:
+  name: research-crew
+  namespace: default
+spec:
+  enabled: true
+  description: "Multi-persona team with a designated channel receiver and @mention routing"
+  category: custom
+  version: "1.0.0"
+  workflowType: delegation
+  authRefs:
+    - secret: my-openai-key
+  channelConfigs:
+    slack: slack-bot-secret
+  agentConfigs:
+    - name: lead
+      displayName: "Lead"
+      channelReceiver: true
+      systemPrompt: |
+        You are the team lead. Answer general channel questions directly and
+        coordinate work across the research crew.
+      channels:
+        - slack
+    - name: researcher
+      displayName: "Researcher"
+      systemPrompt: |
+        You are the research specialist. Investigate technical questions in
+        depth and return concise, evidence-backed answers.
+      channels:
+        - slack
+    - name: writer
+      displayName: "Technical Writer"
+      systemPrompt: |
+        You turn technical findings into clear, structured documentation and
+        summaries.
+  relationships:
+    - source: lead
+      target: researcher
+      type: delegation
+    - source: lead
+      target: writer
+      type: delegation
