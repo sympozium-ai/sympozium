@@ -27,10 +27,13 @@ type personaMentionResult struct {
 	// StrippedText is the message text with the matched @mention removed.
 	StrippedText string
 	// UnknownToken is set when no known persona matched and the message begins
-	// with a leading @<token> that is not a platform broadcast keyword.
+	// with a leading @<token> that is close to an active persona name bound to
+	// the channel (likely a typo rather than an ordinary @username).
 	UnknownToken string
+	// ClosestPersona is the active persona name closest to UnknownToken.
+	ClosestPersona string
 	// UnknownHasTask reports whether non-empty task content remains after a
-	// leading unknown @<token>.
+	// leading close-match unknown @<token>.
 	UnknownHasTask bool
 }
 
@@ -78,6 +81,9 @@ func findAgentByName(agents []sympoziumv1alpha1.Agent, namespace, name string) *
 }
 
 func agentHasChannel(inst *sympoziumv1alpha1.Agent, ch string) bool {
+	if inst == nil {
+		return false
+	}
 	for i := range inst.Spec.Channels {
 		if inst.Spec.Channels[i].Type == ch {
 			return true
@@ -86,19 +92,24 @@ func agentHasChannel(inst *sympoziumv1alpha1.Agent, ch string) bool {
 	return false
 }
 
+// personaBoundToChannel reports whether a persona is bound to msgChannel via
+// either its Ensemble AgentConfigSpec.Channels list or its stamped Agent's
+// Spec.Channels list.
+func personaBoundToChannel(p *sympoziumv1alpha1.AgentConfigSpec, inst *sympoziumv1alpha1.Agent, msgChannel string) bool {
+	if msgChannel == "" {
+		return false
+	}
+	if p != nil && stringSliceContains(p.Channels, msgChannel) {
+		return true
+	}
+	return agentHasChannel(inst, msgChannel)
+}
+
 func personaHasDedicatedChannelConfig(p *sympoziumv1alpha1.AgentConfigSpec, ch string) bool {
 	if p == nil || p.ChannelConfigs == nil {
 		return false
 	}
 	return strings.TrimSpace(p.ChannelConfigs[ch]) != ""
-}
-
-func personaHasAllowedChatsOverride(p *sympoziumv1alpha1.AgentConfigSpec, ch string) bool {
-	if p == nil || p.ChannelAccessControl == nil {
-		return false
-	}
-	ac := p.ChannelAccessControl[ch]
-	return ac != nil && len(ac.AllowedChats) > 0
 }
 
 func findPersonaSpec(ens *sympoziumv1alpha1.Ensemble, personaName string) *sympoziumv1alpha1.AgentConfigSpec {
@@ -112,15 +123,13 @@ func findPersonaSpec(ens *sympoziumv1alpha1.Ensemble, personaName string) *sympo
 
 // resolveChannelReceiver picks the front-door Agent for an inbound channel
 // message arriving at arrivingInst within ens:
-//  1. If an active persona sets channelReceiver: true and is bound to msgChannel
-//     (or has no explicit per-persona channel list while its Agent carries
-//     msgChannel), that persona is the front door — unless arrivingInst uses a
-//     dedicated per-persona channel secret of its own.
-//  2. Otherwise, when arrivingInst does not declare per-persona AllowedChats or
-//     a dedicated per-persona channel secret, fall back to the first active
-//     persona bound to msgChannel (skipping personas with isolated configs).
-//  3. If no other candidate resolves to an existing Agent, arrivingInst remains
-//     the front door.
+//   - If an active persona sets channelReceiver: true and is bound to
+//     msgChannel (or has no explicit per-persona channel list while its Agent
+//     carries msgChannel), that persona is the front door — unless arrivingInst
+//     uses a dedicated per-persona channel secret of its own.
+//   - When no persona sets channelReceiver: true (or none is bound to
+//     msgChannel), arrivingInst remains the front door so existing Ensembles
+//     retain their current behaviour.
 func resolveChannelReceiver(
 	ens *sympoziumv1alpha1.Ensemble,
 	msgChannel string,
@@ -136,7 +145,6 @@ func resolveChannelReceiver(
 		return arrivingInst
 	}
 
-	// Priority 1: explicit channelReceiver marker.
 	for i := range ens.Spec.AgentConfigs {
 		p := &ens.Spec.AgentConfigs[i]
 		if !p.ChannelReceiver || isPersonaExcluded(ens, p.Name) {
@@ -154,26 +162,6 @@ func resolveChannelReceiver(
 			continue
 		}
 		return receiverInst
-	}
-
-	// Preserve per-persona AllowedChats routing (e.g. Discord channel routing)
-	// when no explicit channelReceiver is declared.
-	if personaHasAllowedChatsOverride(arrivingPersona, msgChannel) {
-		return arrivingInst
-	}
-
-	// Priority 2: first active persona bound to msgChannel.
-	for i := range ens.Spec.AgentConfigs {
-		p := &ens.Spec.AgentConfigs[i]
-		if isPersonaExcluded(ens, p.Name) || !stringSliceContains(p.Channels, msgChannel) {
-			continue
-		}
-		if personaHasDedicatedChannelConfig(p, msgChannel) || personaHasAllowedChatsOverride(p, msgChannel) {
-			continue
-		}
-		if candidate := findAgentByName(agents, arrivingInst.Namespace, personaInstanceName(ens, p.Name)); candidate != nil {
-			return candidate
-		}
 	}
 
 	return arrivingInst
@@ -194,10 +182,16 @@ type mentionAlias struct {
 //
 // When no known persona matches, a leading @<token> (optionally preceded by
 // platform <@...> mentions such as a Slack bot mention) is reported in
-// UnknownToken so the caller can emit a user-visible note while keeping the
-// request on the receiver. Inline non-persona @words (e.g. "I'll be @home")
-// are left untouched.
-func resolvePersonaMention(ens *sympoziumv1alpha1.Ensemble, text string) personaMentionResult {
+// UnknownToken only when it is close to an active persona name bound to
+// msgChannel. Ordinary group @usernames (e.g. "@alice can you..." or bare
+// "@alice" on Telegram/WhatsApp) and inline casual @words are left untouched.
+func resolvePersonaMention(
+	ens *sympoziumv1alpha1.Ensemble,
+	msgChannel string,
+	namespace string,
+	agents []sympoziumv1alpha1.Agent,
+	text string,
+) personaMentionResult {
 	if ens == nil || text == "" {
 		return personaMentionResult{}
 	}
@@ -241,8 +235,8 @@ func resolvePersonaMention(ens *sympoziumv1alpha1.Ensemble, text string) persona
 		i += size
 	}
 
-	// Pass 2: check for a leading unknown @<token> (after optional <@...>
-	// Slack/Discord user/bot mentions).
+	// Pass 2: check for a leading @<token> that looks like a near-miss typo of
+	// an active persona bound to msgChannel.
 	trimmed := skipLeadingPlatformMentions(text)
 	if strings.HasPrefix(trimmed, "@") {
 		rest := trimmed[1:]
@@ -256,15 +250,122 @@ func resolvePersonaMention(ens *sympoziumv1alpha1.Ensemble, text string) persona
 		token := strings.TrimRight(rawToken, ",.;:!?)]\"'")
 		if token != "" && !strings.Contains(token, "@") {
 			if _, isBroadcast := platformBroadcastMentions[strings.ToLower(token)]; !isBroadcast {
-				return personaMentionResult{
-					UnknownToken:   token,
-					UnknownHasTask: hasTaskContent(remainder),
+				if closest, ok := closestChannelPersona(ens, msgChannel, namespace, agents, token); ok {
+					return personaMentionResult{
+						UnknownToken:   token,
+						ClosestPersona: closest,
+						UnknownHasTask: hasTaskContent(remainder),
+					}
 				}
 			}
 		}
 	}
 
 	return personaMentionResult{}
+}
+
+// closestChannelPersona returns the active persona bound to msgChannel whose
+// Name or single-word DisplayName is close to token (a plausible typo), or
+// ("", false) when token is unrelated (e.g. an ordinary @username).
+func closestChannelPersona(
+	ens *sympoziumv1alpha1.Ensemble,
+	msgChannel string,
+	namespace string,
+	agents []sympoziumv1alpha1.Agent,
+	token string,
+) (string, bool) {
+	tok := strings.ToLower(strings.TrimSpace(token))
+	tokRunes := []rune(tok)
+	if len(tokRunes) < 3 {
+		return "", false
+	}
+
+	bestName := ""
+	bestDist := 0
+	found := false
+
+	for i := range ens.Spec.AgentConfigs {
+		p := &ens.Spec.AgentConfigs[i]
+		if isPersonaExcluded(ens, p.Name) || strings.TrimSpace(p.Name) == "" {
+			continue
+		}
+		inst := findAgentByName(agents, namespace, personaInstanceName(ens, p.Name))
+		if !personaBoundToChannel(p, inst, msgChannel) {
+			continue
+		}
+
+		cands := []string{strings.ToLower(strings.TrimSpace(p.Name))}
+		if dn := strings.ToLower(strings.TrimSpace(p.DisplayName)); dn != "" && !strings.ContainsFunc(dn, unicode.IsSpace) && dn != cands[0] {
+			cands = append(cands, dn)
+		}
+
+		for _, cand := range cands {
+			candRunes := []rune(cand)
+			dist := levenshteinRunes(tokRunes, candRunes)
+			if !isCloseMentionToken(tok, tokRunes, cand, candRunes, dist) {
+				continue
+			}
+			if !found || dist < bestDist {
+				found = true
+				bestDist = dist
+				bestName = p.Name
+			}
+		}
+	}
+
+	return bestName, found
+}
+
+func isCloseMentionToken(tok string, tokRunes []rune, cand string, candRunes []rune, dist int) bool {
+	if dist == 0 {
+		return false
+	}
+	if len(candRunes) >= 3 && len(candRunes) <= 4 && dist == 1 {
+		return true
+	}
+	if len(candRunes) >= 5 && dist <= 2 {
+		return true
+	}
+	if len(tokRunes) >= 4 && len(candRunes) >= 4 && (strings.HasPrefix(cand, tok) || strings.HasPrefix(tok, cand)) {
+		return true
+	}
+	return false
+}
+
+func levenshteinRunes(a, b []rune) int {
+	if len(a) == 0 {
+		return len(b)
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	prev := make([]int, len(b)+1)
+	curr := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		curr[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			del := prev[j] + 1
+			ins := curr[j-1] + 1
+			sub := prev[j-1] + cost
+			m := del
+			if ins < m {
+				m = ins
+			}
+			if sub < m {
+				m = sub
+			}
+			curr[j] = m
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(b)]
 }
 
 func isMentionStartBoundary(s string, atIdx int) bool {
@@ -345,15 +446,25 @@ func hasTaskContent(text string) bool {
 	return strings.TrimSpace(skipLeadingPlatformMentions(text)) != ""
 }
 
-// formatAvailablePersonas renders the active personas of ens for user-facing
-// unknown-mention notes (e.g. "@lead, @researcher").
-func formatAvailablePersonas(ens *sympoziumv1alpha1.Ensemble) string {
+// formatAvailablePersonasForChannel renders the active personas of ens that
+// are bound to msgChannel for user-facing unknown-mention notes.
+func formatAvailablePersonasForChannel(
+	ens *sympoziumv1alpha1.Ensemble,
+	msgChannel string,
+	namespace string,
+	agents []sympoziumv1alpha1.Agent,
+) string {
 	if ens == nil {
 		return ""
 	}
 	var names []string
-	for _, p := range ens.Spec.AgentConfigs {
+	for i := range ens.Spec.AgentConfigs {
+		p := &ens.Spec.AgentConfigs[i]
 		if isPersonaExcluded(ens, p.Name) || strings.TrimSpace(p.Name) == "" {
+			continue
+		}
+		inst := findAgentByName(agents, namespace, personaInstanceName(ens, p.Name))
+		if !personaBoundToChannel(p, inst, msgChannel) {
 			continue
 		}
 		names = append(names, "@"+p.Name)
@@ -361,17 +472,24 @@ func formatAvailablePersonas(ens *sympoziumv1alpha1.Ensemble) string {
 	return strings.Join(names, ", ")
 }
 
-func unknownPersonaNote(token string, ens *sympoziumv1alpha1.Ensemble, receiver *sympoziumv1alpha1.Agent, hasTask bool) string {
-	available := formatAvailablePersonas(ens)
+func unknownPersonaNote(
+	token string,
+	closest string,
+	available string,
+	receiver *sympoziumv1alpha1.Agent,
+	hasTask bool,
+) string {
+	var hint string
+	switch {
+	case closest != "" && available != "":
+		hint = fmt.Sprintf(" (did you mean @%s? available: %s)", closest, available)
+	case closest != "":
+		hint = fmt.Sprintf(" (did you mean @%s?)", closest)
+	case available != "":
+		hint = fmt.Sprintf(" (available: %s)", available)
+	}
 	if !hasTask {
-		if available != "" {
-			return fmt.Sprintf("Unknown persona @%s (available: %s).", token, available)
-		}
-		return fmt.Sprintf("Unknown persona @%s.", token)
+		return fmt.Sprintf("Unknown persona @%s%s.", token, hint)
 	}
-	receiverName := resolveAgentDisplayName(receiver)
-	if available != "" {
-		return fmt.Sprintf("Unknown persona @%s (available: %s) — handling with %s.", token, available, receiverName)
-	}
-	return fmt.Sprintf("Unknown persona @%s — handling with %s.", token, receiverName)
+	return fmt.Sprintf("Unknown persona @%s%s — handling with %s.", token, hint, resolveAgentDisplayName(receiver))
 }

@@ -312,9 +312,10 @@ func (cr *ChannelRouter) handleInbound(ctx context.Context, event *eventbus.Even
 	taskText := msg.Text
 
 	// Route @<name> / @<displayName> mentions to the addressed Ensemble persona
-	// after front-door authorization has succeeded.
+	// after front-door authorization has succeeded, verifying the target
+	// persona's own channel binding and channel access rules before delegating.
 	if ens != nil {
-		mention := resolvePersonaMention(ens, msg.Text)
+		mention := resolvePersonaMention(ens, msg.Channel, arrivingInst.Namespace, instances.Items, msg.Text)
 		switch {
 		case mention.Persona != nil:
 			if !hasTaskContent(mention.StrippedText) {
@@ -325,7 +326,8 @@ func (cr *ChannelRouter) handleInbound(ctx context.Context, event *eventbus.Even
 			taskText = mention.StrippedText
 			delegateName := personaInstanceName(ens, mention.Persona.Name)
 			delegateInst := findAgentByName(instances.Items, arrivingInst.Namespace, delegateName)
-			if delegateInst == nil {
+			switch {
+			case delegateInst == nil:
 				cr.Log.Info("Mentioned persona agent not installed; falling back to receiver",
 					"ensemble", ens.Name, "persona", mention.Persona.Name,
 					"expectedInstance", delegateName, "receiver", frontDoor.Name)
@@ -333,13 +335,35 @@ func (cr *ChannelRouter) handleInbound(ctx context.Context, event *eventbus.Even
 					"Persona @%s is not currently installed — handling with %s.",
 					mention.Persona.Name, resolveAgentDisplayName(frontDoor),
 				))
-			} else {
-				targetInst = delegateInst
+			case delegateInst.Name == frontDoor.Name:
+				targetInst = frontDoor
+			case !personaBoundToChannel(mention.Persona, delegateInst, msg.Channel):
+				cr.Log.Info("Mentioned persona is not bound to channel; falling back to receiver",
+					"ensemble", ens.Name, "persona", mention.Persona.Name,
+					"channel", msg.Channel, "receiver", frontDoor.Name)
+				cr.sendRoutingNote(ctx, msg, frontDoor, fmt.Sprintf(
+					"Persona @%s is not bound to %s — handling with %s.",
+					mention.Persona.Name, msg.Channel, resolveAgentDisplayName(frontDoor),
+				))
+			default:
+				if allowed, _ := checkChannelAccess(delegateInst, &msg); !allowed {
+					cr.Log.Info("Mentioned persona access control denied message; falling back to receiver",
+						"ensemble", ens.Name, "persona", mention.Persona.Name,
+						"channel", msg.Channel, "senderId", msg.SenderID, "chatId", msg.ChatID,
+						"receiver", frontDoor.Name)
+					cr.sendRoutingNote(ctx, msg, frontDoor, fmt.Sprintf(
+						"Persona @%s is not allowed for this %s chat or sender — handling with %s.",
+						mention.Persona.Name, msg.Channel, resolveAgentDisplayName(frontDoor),
+					))
+				} else {
+					targetInst = delegateInst
+				}
 			}
 		case mention.UnknownToken != "":
-			cr.sendRoutingNote(ctx, msg, frontDoor, unknownPersonaNote(mention.UnknownToken, ens, frontDoor, mention.UnknownHasTask))
+			available := formatAvailablePersonasForChannel(ens, msg.Channel, arrivingInst.Namespace, instances.Items)
+			cr.sendRoutingNote(ctx, msg, frontDoor, unknownPersonaNote(mention.UnknownToken, mention.ClosestPersona, available, frontDoor, mention.UnknownHasTask))
 			if !mention.UnknownHasTask {
-				cr.Log.Info("Skipping channel message with bare unknown @mention",
+				cr.Log.Info("Skipping channel message with bare near-miss unknown @mention",
 					"instance", frontDoor.Name, "mention", mention.UnknownToken, "channel", msg.Channel)
 				return
 			}

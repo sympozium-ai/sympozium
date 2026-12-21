@@ -72,7 +72,7 @@ spec:
 
 - **At most one receiver per Ensemble:** the CRD enforces `self.filter(c, has(c.channelReceiver) && c.channelReceiver).size() <= 1` with CEL validation, so applying an Ensemble with more than one `channelReceiver: true` is **rejected at admission**.
 - **Channel-agnostic:** `channelReceiver` applies to whichever channel types that persona is bound to (for example Slack or Discord) without affecting personas bound to other channels or dedicated per-persona `channelConfigs` secrets.
-- **Fallback when unset:** if no persona sets `channelReceiver: true`, inbound messages fall back to the first active persona bound to that channel while preserving per-persona `allowedChats` (such as Discord per-channel routing) and per-persona `channelConfigs` isolation.
+- **Fallback when unset:** if no persona sets `channelReceiver: true`, inbound messages stay on the arriving Agent, preserving existing behaviour for all Ensembles.
 
 ### Addressing teammates with `@mention`
 
@@ -80,8 +80,9 @@ When an inbound message arrives at an Ensemble, the channel router:
 
 1. **Enforces access control and mute/trigger rules on the front-door receiver first.** Mentioning another persona (`@researcher ...`) can never bypass `allowedSenders`, `allowedChats`, `deniedSenders`, or muted chats on the receiver.
 2. **Matches `@<name>` or `@<displayName>` (case-insensitive)** against active (non-excluded) personas in the Ensemble. Trailing punctuation such as `@researcher,` or `@Researcher:` is trimmed, email addresses and URLs (`user@example.com`) are ignored, and chat broadcast keywords (`@here`, `@channel`, `@everyone`, `@group`) are ignored.
-3. **Strips the mention and runs the addressed persona.** If nothing remains after stripping the mention (for example a bare `"@researcher"`), no empty `AgentRun` is created.
-4. **Handles unknown leading `@mentions` safely.** If a message begins with an unrecognised `@name` (such as `"@ghost check prod"`), the router posts a short in-thread note listing the available personas and keeps the request on the front-door receiver so it is still answered. Casual inline `@words` (such as `"I'll be @home tomorrow"`) are left untouched.
-5. **Routes replies back through the originating channel pod** (`sympozium.ai/reply-instance`), attributed under the handling persona's `displayName` (`Username`). On Slack, if the token lacks `chat:write.customize` (`missing_scope` or `not_allowed_token_type`), the Slack channel retries once without custom attribution and caches the fallback.
+3. **Verifies the target persona's own channel binding and access rules before delegating.** The addressed persona must be bound to the inbound channel type and pass its own `channelAccessControl` rules (`allowedChats`, `allowedSenders`, `deniedSenders`); otherwise the router posts an in-thread note and keeps the request on the front-door receiver.
+4. **Strips the mention and runs the addressed persona.** If nothing remains after stripping the mention (for example a bare `"@researcher"`), no empty `AgentRun` is created.
+5. **Handles near-miss unknown leading `@mentions` safely.** If a message begins with an unrecognised `@name` that is close to an active channel-bound persona name (such as `"@resercher check prod"`), the router posts a short in-thread note suggesting the closest persona and keeps the request on the front-door receiver so it is still answered. Ordinary group `@username` mentions (including bare `"@alice"` on Telegram or WhatsApp) and casual inline `@words` (such as `"I'll be @home tomorrow"`) are left untouched.
+6. **Routes replies back through the originating channel pod** (`sympozium.ai/reply-instance`), attributed under the handling persona's `displayName` (`Username`).
 
 See [`examples/yaml/ensemble-channel-routing.yaml`](../../examples/yaml/ensemble-channel-routing.yaml) for a complete manifest.

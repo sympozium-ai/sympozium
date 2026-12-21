@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -65,16 +66,25 @@ func testCrewEnsemble() *sympoziumv1alpha1.Ensemble {
 					Name:         "analyst",
 					DisplayName:  "Data Analyst",
 					SystemPrompt: "analyst prompt",
+					Channels:     []string{"slack"},
 				},
 				{
 					Name:         "data-analyst-pro",
 					DisplayName:  "Data Analyst Pro",
 					SystemPrompt: "pro analyst prompt",
+					Channels:     []string{"slack"},
+				},
+				{
+					Name:         "writer",
+					DisplayName:  "Writer",
+					SystemPrompt: "writer prompt",
+					Channels:     []string{"telegram"},
 				},
 				{
 					Name:         "retired",
 					DisplayName:  "Retired",
 					SystemPrompt: "retired prompt",
+					Channels:     []string{"slack"},
 				},
 			},
 		},
@@ -84,6 +94,7 @@ func testCrewEnsemble() *sympoziumv1alpha1.Ensemble {
 				{Name: "researcher", InstanceName: "crew-researcher"},
 				{Name: "analyst", InstanceName: "crew-analyst"},
 				{Name: "data-analyst-pro", InstanceName: "crew-data-analyst-pro"},
+				{Name: "writer", InstanceName: "crew-writer"},
 			},
 		},
 	}
@@ -125,18 +136,28 @@ func inboundEvent(t *testing.T, msg channel.InboundMessage) *eventbus.Event {
 
 func TestResolvePersonaMention(t *testing.T) {
 	ens := testCrewEnsemble()
+	agents := []sympoziumv1alpha1.Agent{
+		*testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"}),
+		*testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"}),
+		*testCrewAgent("crew-analyst", "analyst", "Data Analyst", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"}),
+		*testCrewAgent("crew-data-analyst-pro", "data-analyst-pro", "Data Analyst Pro", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"}),
+		*testCrewAgent("crew-writer", "writer", "Writer", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "telegram"}),
+	}
 
 	tests := []struct {
 		name           string
+		channel        string
 		text           string
 		wantPersona    string
 		wantStripped   string
 		wantUnknown    string
+		wantClosest    string
 		wantUnknownTsk bool
 		wantHasContent bool
 	}{
 		{
 			name:           "matches persona name case-insensitively",
+			channel:        "slack",
 			text:           "@Researcher dig into Q4 metrics",
 			wantPersona:    "researcher",
 			wantStripped:   "dig into Q4 metrics",
@@ -144,6 +165,7 @@ func TestResolvePersonaMention(t *testing.T) {
 		},
 		{
 			name:           "trims trailing comma and colon punctuation",
+			channel:        "slack",
 			text:           "@researcher, can you verify the logs?",
 			wantPersona:    "researcher",
 			wantStripped:   "can you verify the logs?",
@@ -151,6 +173,7 @@ func TestResolvePersonaMention(t *testing.T) {
 		},
 		{
 			name:           "matches multi-word DisplayName",
+			channel:        "slack",
 			text:           "@Data Analyst: summarize pipeline errors",
 			wantPersona:    "analyst",
 			wantStripped:   "summarize pipeline errors",
@@ -158,6 +181,7 @@ func TestResolvePersonaMention(t *testing.T) {
 		},
 		{
 			name:           "prefers longest alias before prefix match",
+			channel:        "slack",
 			text:           "@Data Analyst Pro check anomalies",
 			wantPersona:    "data-analyst-pro",
 			wantStripped:   "check anomalies",
@@ -165,6 +189,7 @@ func TestResolvePersonaMention(t *testing.T) {
 		},
 		{
 			name:           "matches after Slack bot mention prefix",
+			channel:        "slack",
 			text:           "<@U01BOTID> @researcher check cluster health",
 			wantPersona:    "researcher",
 			wantStripped:   "<@U01BOTID> check cluster health",
@@ -172,6 +197,7 @@ func TestResolvePersonaMention(t *testing.T) {
 		},
 		{
 			name:           "matches mid-sentence mention",
+			channel:        "slack",
 			text:           "please ask @researcher to check prod",
 			wantPersona:    "researcher",
 			wantStripped:   "please ask to check prod",
@@ -179,6 +205,7 @@ func TestResolvePersonaMention(t *testing.T) {
 		},
 		{
 			name:           "bare mention produces empty task",
+			channel:        "slack",
 			text:           "@researcher,",
 			wantPersona:    "researcher",
 			wantStripped:   "",
@@ -186,95 +213,117 @@ func TestResolvePersonaMention(t *testing.T) {
 		},
 		{
 			name:           "slack bot prefix plus bare mention has no task content",
+			channel:        "slack",
 			text:           "<@U01BOTID> @researcher!",
 			wantPersona:    "researcher",
 			wantStripped:   "<@U01BOTID>",
 			wantHasContent: false,
 		},
 		{
-			name:         "ignores email addresses",
-			text:         "send the report to researcher@example.com",
-			wantPersona:  "",
-			wantUnknown:  "",
-			wantStripped: "",
+			name:    "ignores email addresses",
+			channel: "slack",
+			text:    "send the report to researcher@example.com",
 		},
 		{
-			name:         "ignores URLs with userinfo",
-			text:         "check https://researcher@internal.local/db",
-			wantPersona:  "",
-			wantUnknown:  "",
-			wantStripped: "",
+			name:    "ignores URLs with userinfo",
+			channel: "slack",
+			text:    "check https://researcher@internal.local/db",
 		},
 		{
-			name:           "does not prefix-match partial identifier",
+			name:           "does not prefix-match partial identifier and flags near-miss",
+			channel:        "slack",
 			text:           "@researcher2 check prod",
-			wantPersona:    "",
 			wantUnknown:    "researcher2",
+			wantClosest:    "researcher",
 			wantUnknownTsk: true,
 		},
 		{
-			name:        "ignores broadcast @here",
-			text:        "@here please review the release",
-			wantPersona: "",
-			wantUnknown: "",
+			name:    "ignores broadcast @here",
+			channel: "slack",
+			text:    "@here please review the release",
 		},
 		{
-			name:        "ignores broadcast @channel",
-			text:        "@channel deployment starting",
-			wantPersona: "",
-			wantUnknown: "",
+			name:    "ignores broadcast @channel",
+			channel: "slack",
+			text:    "@channel deployment starting",
 		},
 		{
-			name:        "ignores broadcast @everyone",
-			text:        "@everyone standup in 5",
-			wantPersona: "",
-			wantUnknown: "",
+			name:    "ignores broadcast @everyone",
+			channel: "slack",
+			text:    "@everyone standup in 5",
 		},
 		{
-			name:        "ignores broadcast @group",
-			text:        "@group heads up",
-			wantPersona: "",
-			wantUnknown: "",
+			name:    "ignores broadcast @group",
+			channel: "slack",
+			text:    "@group heads up",
 		},
 		{
-			name:        "leaves inline casual @word untouched",
-			text:        "I'll be @home tomorrow morning",
-			wantPersona: "",
-			wantUnknown: "",
+			name:    "leaves inline casual @word untouched",
+			channel: "slack",
+			text:    "I'll be @home tomorrow morning",
 		},
 		{
-			name:           "reports leading unknown @mention with task",
-			text:           "@ghost, can you dig into X?",
-			wantPersona:    "",
-			wantUnknown:    "ghost",
+			name:    "ignores ordinary group @username on Telegram",
+			channel: "telegram",
+			text:    "@alice can you review this?",
+		},
+		{
+			name:    "ignores bare ordinary @username on WhatsApp",
+			channel: "whatsapp",
+			text:    "@alice",
+		},
+		{
+			name:    "ignores unrelated @ghost name",
+			channel: "slack",
+			text:    "@ghost can you dig into X?",
+		},
+		{
+			name:           "flags near-miss typo of active channel-bound persona with task",
+			channel:        "slack",
+			text:           "@resercher, can you dig into X?",
+			wantUnknown:    "resercher",
+			wantClosest:    "researcher",
 			wantUnknownTsk: true,
 		},
 		{
-			name:           "reports leading unknown @mention after Slack bot mention",
-			text:           "<@U01BOTID> @ghost check prod",
-			wantPersona:    "",
-			wantUnknown:    "ghost",
+			name:           "flags near-miss typo of short persona name",
+			channel:        "slack",
+			text:           "@leed check status",
+			wantUnknown:    "leed",
+			wantClosest:    "lead",
 			wantUnknownTsk: true,
 		},
 		{
-			name:           "reports bare leading unknown @mention without task",
-			text:           "@ghost",
-			wantPersona:    "",
-			wantUnknown:    "ghost",
+			name:           "flags near-miss typo after Slack bot mention",
+			channel:        "slack",
+			text:           "<@U01BOTID> @resercher check prod",
+			wantUnknown:    "resercher",
+			wantClosest:    "researcher",
+			wantUnknownTsk: true,
+		},
+		{
+			name:           "flags bare near-miss typo without task",
+			channel:        "slack",
+			text:           "@resercher",
+			wantUnknown:    "resercher",
+			wantClosest:    "researcher",
 			wantUnknownTsk: false,
 		},
 		{
-			name:           "excluded persona is treated as unknown",
-			text:           "@retired check history",
-			wantPersona:    "",
-			wantUnknown:    "retired",
-			wantUnknownTsk: true,
+			name:    "does not suggest persona bound only to a different channel",
+			channel: "slack",
+			text:    "@writter draft release notes",
+		},
+		{
+			name:    "excluded persona is not matched or suggested",
+			channel: "slack",
+			text:    "@retired check history",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := resolvePersonaMention(ens, tt.text)
+			got := resolvePersonaMention(ens, tt.channel, "default", agents, tt.text)
 			gotPersona := ""
 			if got.Persona != nil {
 				gotPersona = got.Persona.Name
@@ -287,6 +336,9 @@ func TestResolvePersonaMention(t *testing.T) {
 			}
 			if got.UnknownToken != tt.wantUnknown {
 				t.Errorf("unknownToken = %q, want %q", got.UnknownToken, tt.wantUnknown)
+			}
+			if got.ClosestPersona != tt.wantClosest {
+				t.Errorf("closestPersona = %q, want %q", got.ClosestPersona, tt.wantClosest)
 			}
 			if got.UnknownHasTask != tt.wantUnknownTsk {
 				t.Errorf("unknownHasTask = %v, want %v", got.UnknownHasTask, tt.wantUnknownTsk)
@@ -347,57 +399,24 @@ func TestResolveChannelReceiver(t *testing.T) {
 		}
 	})
 
-	t.Run("fallback picks first channel-bound persona when channelReceiver unset", func(t *testing.T) {
+	t.Run("when channelReceiver is unset, arriving agent remains receiver", func(t *testing.T) {
 		ens := &sympoziumv1alpha1.Ensemble{
 			ObjectMeta: metav1.ObjectMeta{Name: "crew", Namespace: "default"},
 			Spec: sympoziumv1alpha1.EnsembleSpec{
+				ChannelConfigs: map[string]string{"slack": "shared-slack-secret"},
 				AgentConfigs: []sympoziumv1alpha1.AgentConfigSpec{
-					{Name: "worker-no-chan"},
 					{Name: "first-bound", Channels: []string{"slack"}},
 					{Name: "second-bound", Channels: []string{"slack"}},
 				},
 			},
 		}
 		agents := []sympoziumv1alpha1.Agent{
-			*testCrewAgent("crew-worker-no-chan", "worker-no-chan", "Worker", "gpt-4o"),
 			*testCrewAgent("crew-first-bound", "first-bound", "First", "gpt-4o"),
 			*testCrewAgent("crew-second-bound", "second-bound", "Second", "gpt-4o"),
 		}
-		got := resolveChannelReceiver(ens, "slack", &agents[2], agents)
-		if got.Name != "crew-first-bound" {
-			t.Errorf("receiver = %q, want crew-first-bound", got.Name)
-		}
-	})
-
-	t.Run("preserves per-persona AllowedChats Discord routing when channelReceiver unset", func(t *testing.T) {
-		ens := &sympoziumv1alpha1.Ensemble{
-			ObjectMeta: metav1.ObjectMeta{Name: "crew", Namespace: "default"},
-			Spec: sympoziumv1alpha1.EnsembleSpec{
-				AgentConfigs: []sympoziumv1alpha1.AgentConfigSpec{
-					{
-						Name:     "devops",
-						Channels: []string{"discord"},
-						ChannelAccessControl: map[string]*sympoziumv1alpha1.ChannelAccessControl{
-							"discord": {AllowedChats: []string{"C-devops"}},
-						},
-					},
-					{
-						Name:     "billing",
-						Channels: []string{"discord"},
-						ChannelAccessControl: map[string]*sympoziumv1alpha1.ChannelAccessControl{
-							"discord": {AllowedChats: []string{"C-billing"}},
-						},
-					},
-				},
-			},
-		}
-		agents := []sympoziumv1alpha1.Agent{
-			*testCrewAgent("crew-devops", "devops", "DevOps", "gpt-4o"),
-			*testCrewAgent("crew-billing", "billing", "Billing", "gpt-4o"),
-		}
-		got := resolveChannelReceiver(ens, "discord", &agents[1], agents)
-		if got.Name != "crew-billing" {
-			t.Errorf("receiver = %q, want crew-billing (per-persona AllowedChats must stay isolated)", got.Name)
+		got := resolveChannelReceiver(ens, "slack", &agents[1], agents)
+		if got.Name != "crew-second-bound" {
+			t.Errorf("receiver = %q, want crew-second-bound (arriving agent must stay receiver when channelReceiver is unset)", got.Name)
 		}
 	})
 
@@ -487,12 +506,44 @@ func TestHandleInbound_RoutesPlainMessageToDesignatedReceiver(t *testing.T) {
 	}
 }
 
+func TestHandleInbound_PlainMessageStaysOnArrivingAgentWhenNoReceiverSet(t *testing.T) {
+	scheme := routingTestScheme(t)
+	ens := testCrewEnsemble()
+	ens.Spec.AgentConfigs[0].ChannelReceiver = false // no persona sets channelReceiver
+
+	lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
+	researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o-mini", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead, researcher).Build()
+	bus := &recordingEventBus{}
+	cr := &ChannelRouter{Client: cl, EventBus: bus, Log: logr.Discard()}
+
+	cr.handleInbound(context.Background(), inboundEvent(t, channel.InboundMessage{
+		Channel:      "slack",
+		InstanceName: "crew-researcher",
+		SenderID:     "U-ALICE",
+		ChatID:       "C123",
+		Text:         "what is the release status?",
+	}))
+
+	var runs sympoziumv1alpha1.AgentRunList
+	if err := cl.List(context.Background(), &runs); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(runs.Items) != 1 {
+		t.Fatalf("created runs = %d, want 1", len(runs.Items))
+	}
+	if runs.Items[0].Spec.AgentRef != "crew-researcher" {
+		t.Errorf("AgentRef = %q, want crew-researcher (plain message must stay on arriving agent)", runs.Items[0].Spec.AgentRef)
+	}
+}
+
 func TestHandleInbound_MentionDelegationAndOutboundAttribution(t *testing.T) {
 	scheme := routingTestScheme(t)
 	ens := testCrewEnsemble()
 	lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
-	// analyst has no Slack channel pod of its own; replies must still return via crew-lead.
-	analyst := testCrewAgent("crew-analyst", "analyst", "Data Analyst", "claude-sonnet-4")
+	// analyst is bound to slack on the Ensemble; its replies must route back via crew-lead.
+	analyst := testCrewAgent("crew-analyst", "analyst", "Data Analyst", "claude-sonnet-4", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
 
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead, analyst).Build()
 	bus := &recordingEventBus{}
@@ -588,6 +639,134 @@ func TestHandleInbound_MentionDelegationAndOutboundAttribution(t *testing.T) {
 	}
 }
 
+func TestHandleInbound_DelegateChannelBindingAndAccessControl(t *testing.T) {
+	t.Run("mentioned persona not bound to inbound channel falls back to front door with note", func(t *testing.T) {
+		scheme := routingTestScheme(t)
+		ens := testCrewEnsemble()
+		lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
+		// writer is bound only to telegram, not slack.
+		writer := testCrewAgent("crew-writer", "writer", "Writer", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "telegram"})
+
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead, writer).Build()
+		bus := &recordingEventBus{}
+		cr := &ChannelRouter{Client: cl, EventBus: bus, Log: logr.Discard()}
+
+		cr.handleInbound(context.Background(), inboundEvent(t, channel.InboundMessage{
+			Channel:      "slack",
+			InstanceName: "crew-lead",
+			SenderID:     "U-ALICE",
+			ChatID:       "C123",
+			ThreadID:     "1700.3",
+			Text:         "@writer draft the release summary",
+			Metadata:     map[string]string{"ts": "1700.3"},
+		}))
+
+		var runs sympoziumv1alpha1.AgentRunList
+		if err := cl.List(context.Background(), &runs); err != nil {
+			t.Fatalf("list runs: %v", err)
+		}
+		if len(runs.Items) != 1 {
+			t.Fatalf("created runs = %d, want 1 fallback run on front door", len(runs.Items))
+		}
+		if runs.Items[0].Spec.AgentRef != "crew-lead" {
+			t.Errorf("AgentRef = %q, want crew-lead (must not delegate to unbound persona)", runs.Items[0].Spec.AgentRef)
+		}
+		if runs.Items[0].Spec.Task.GetPrompt() != "draft the release summary" {
+			t.Errorf("Task = %q, want %q", runs.Items[0].Spec.Task.GetPrompt(), "draft the release summary")
+		}
+		notes := outboundTextMessages(t, bus.published)
+		if len(notes) != 1 {
+			t.Fatalf("routing notes = %d, want 1", len(notes))
+		}
+		if !strings.Contains(notes[0].msg.Text, "@writer") || !strings.Contains(notes[0].msg.Text, "not bound to slack") {
+			t.Errorf("unexpected unbound-channel note: %q", notes[0].msg.Text)
+		}
+		if notes[0].instanceName != "crew-lead" || notes[0].msg.ThreadID != "1700.3" {
+			t.Errorf("note delivery = %+v", notes[0])
+		}
+	})
+
+	t.Run("mentioned persona AllowedChats denial falls back to front door with note", func(t *testing.T) {
+		scheme := routingTestScheme(t)
+		ens := testCrewEnsemble()
+		lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
+		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o", sympoziumv1alpha1.ChannelSpec{
+			Type: "slack",
+			AccessControl: &sympoziumv1alpha1.ChannelAccessControl{
+				AllowedChats: []string{"C-RESEARCH-ONLY"},
+			},
+		})
+
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead, researcher).Build()
+		bus := &recordingEventBus{}
+		cr := &ChannelRouter{Client: cl, EventBus: bus, Log: logr.Discard()}
+
+		cr.handleInbound(context.Background(), inboundEvent(t, channel.InboundMessage{
+			Channel:      "slack",
+			InstanceName: "crew-lead",
+			SenderID:     "U-ALICE",
+			ChatID:       "C-GENERAL",
+			ThreadID:     "1700.4",
+			Text:         "@researcher dig into X",
+			Metadata:     map[string]string{"ts": "1700.4"},
+		}))
+
+		var runs sympoziumv1alpha1.AgentRunList
+		if err := cl.List(context.Background(), &runs); err != nil {
+			t.Fatalf("list runs: %v", err)
+		}
+		if len(runs.Items) != 1 {
+			t.Fatalf("created runs = %d, want 1 fallback run on front door", len(runs.Items))
+		}
+		if runs.Items[0].Spec.AgentRef != "crew-lead" {
+			t.Errorf("AgentRef = %q, want crew-lead (must enforce delegate AllowedChats)", runs.Items[0].Spec.AgentRef)
+		}
+		notes := outboundTextMessages(t, bus.published)
+		if len(notes) != 1 {
+			t.Fatalf("routing notes = %d, want 1", len(notes))
+		}
+		if !strings.Contains(notes[0].msg.Text, "@researcher") || !strings.Contains(notes[0].msg.Text, "not allowed") {
+			t.Errorf("unexpected delegate-access note: %q", notes[0].msg.Text)
+		}
+	})
+
+	t.Run("mentioned persona DeniedSenders rejection falls back to front door with note", func(t *testing.T) {
+		scheme := routingTestScheme(t)
+		ens := testCrewEnsemble()
+		lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
+		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o", sympoziumv1alpha1.ChannelSpec{
+			Type: "slack",
+			AccessControl: &sympoziumv1alpha1.ChannelAccessControl{
+				DeniedSenders: []string{"U-ALICE"},
+			},
+		})
+
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead, researcher).Build()
+		bus := &recordingEventBus{}
+		cr := &ChannelRouter{Client: cl, EventBus: bus, Log: logr.Discard()}
+
+		cr.handleInbound(context.Background(), inboundEvent(t, channel.InboundMessage{
+			Channel:      "slack",
+			InstanceName: "crew-lead",
+			SenderID:     "U-ALICE",
+			ChatID:       "C123",
+			Text:         "@researcher check logs",
+		}))
+
+		var runs sympoziumv1alpha1.AgentRunList
+		if err := cl.List(context.Background(), &runs); err != nil {
+			t.Fatalf("list runs: %v", err)
+		}
+		if len(runs.Items) != 1 || runs.Items[0].Spec.AgentRef != "crew-lead" {
+			t.Fatalf("runs = %+v, want 1 fallback run on crew-lead", runs.Items)
+		}
+		notes := outboundTextMessages(t, bus.published)
+		if len(notes) != 1 || !strings.Contains(notes[0].msg.Text, "@researcher") {
+			t.Fatalf("notes = %+v, want 1 fallback note mentioning @researcher", notes)
+		}
+	})
+}
+
 func TestHandleInbound_FrontDoorAccessControlAndMuteCannotBeBypassed(t *testing.T) {
 	t.Run("blocked sender cannot bypass front-door AllowedSenders via @mention", func(t *testing.T) {
 		scheme := routingTestScheme(t)
@@ -599,8 +778,7 @@ func TestHandleInbound_FrontDoorAccessControlAndMuteCannotBeBypassed(t *testing.
 				DenyMessage:    "not authorized",
 			},
 		})
-		// researcher has no channel access control rules of its own.
-		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o")
+		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
 
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead, researcher).Build()
 		bus := &recordingEventBus{}
@@ -675,7 +853,7 @@ func TestHandleInbound_FrontDoorAccessControlAndMuteCannotBeBypassed(t *testing.
 				StartKeywords: []string{"unmute"},
 			},
 		})
-		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o")
+		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
 		// Pre-populate muted state on crew-lead using the real muteStore key format.
 		muteCM := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
@@ -714,7 +892,7 @@ func TestHandleInbound_EmptyTaskUnknownMentionAndErrors(t *testing.T) {
 		scheme := routingTestScheme(t)
 		ens := testCrewEnsemble()
 		lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
-		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o")
+		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
 
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead, researcher).Build()
 		bus := &recordingEventBus{}
@@ -737,12 +915,13 @@ func TestHandleInbound_EmptyTaskUnknownMentionAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown leading @name stays on receiver and posts user-visible note", func(t *testing.T) {
+	t.Run("near-miss unknown leading @name stays on receiver and posts suggestion note", func(t *testing.T) {
 		scheme := routingTestScheme(t)
 		ens := testCrewEnsemble()
 		lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
+		researcher := testCrewAgent("crew-researcher", "researcher", "Researcher", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
 
-		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead).Build()
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, lead, researcher).Build()
 		bus := &recordingEventBus{}
 		cr := &ChannelRouter{Client: cl, EventBus: bus, Log: logr.Discard()}
 
@@ -752,7 +931,7 @@ func TestHandleInbound_EmptyTaskUnknownMentionAndErrors(t *testing.T) {
 			SenderID:     "U-ALICE",
 			ChatID:       "C123",
 			ThreadID:     "1700.9",
-			Text:         "@ghost check the build",
+			Text:         "@resercher check the build",
 			Metadata:     map[string]string{"ts": "1700.9"},
 		}))
 
@@ -771,18 +950,18 @@ func TestHandleInbound_EmptyTaskUnknownMentionAndErrors(t *testing.T) {
 			t.Fatalf("routing notes = %d, want 1", len(notes))
 		}
 		note := notes[0].msg
-		if !strings.Contains(note.Text, "@ghost") || !strings.Contains(note.Text, "@lead") || !strings.Contains(note.Text, "@researcher") {
-			t.Errorf("unexpected unknown-mention note: %q", note.Text)
+		if !strings.Contains(note.Text, "@resercher") || !strings.Contains(note.Text, "did you mean @researcher?") || !strings.Contains(note.Text, "@lead") {
+			t.Errorf("unexpected near-miss note: %q", note.Text)
 		}
-		if strings.Contains(note.Text, "@retired") {
-			t.Errorf("note should not advertise excluded persona @retired: %q", note.Text)
+		if strings.Contains(note.Text, "@retired") || strings.Contains(note.Text, "@writer") {
+			t.Errorf("note should not advertise excluded or unbound personas: %q", note.Text)
 		}
 		if note.ThreadID != "1700.9" || note.Username != "Lead" {
 			t.Errorf("note thread/username = %+v", note)
 		}
 	})
 
-	t.Run("bare unknown leading @name sends note and creates no AgentRun", func(t *testing.T) {
+	t.Run("bare near-miss leading @name sends note and creates no AgentRun", func(t *testing.T) {
 		scheme := routingTestScheme(t)
 		ens := testCrewEnsemble()
 		lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
@@ -796,7 +975,7 @@ func TestHandleInbound_EmptyTaskUnknownMentionAndErrors(t *testing.T) {
 			InstanceName: "crew-lead",
 			SenderID:     "U-ALICE",
 			ChatID:       "C123",
-			Text:         "@ghost",
+			Text:         "@resercher",
 		}))
 
 		var runs sympoziumv1alpha1.AgentRunList
@@ -804,10 +983,75 @@ func TestHandleInbound_EmptyTaskUnknownMentionAndErrors(t *testing.T) {
 			t.Fatalf("list runs: %v", err)
 		}
 		if len(runs.Items) != 0 {
-			t.Fatalf("created runs = %d, want 0 for bare unknown mention", len(runs.Items))
+			t.Fatalf("created runs = %d, want 0 for bare near-miss mention", len(runs.Items))
 		}
-		if len(bus.published) != 1 {
-			t.Fatalf("routing notes = %d, want 1", len(bus.published))
+		notes := outboundTextMessages(t, bus.published)
+		if len(notes) != 1 {
+			t.Fatalf("routing notes = %d, want 1", len(notes))
+		}
+	})
+
+	t.Run("ordinary @username in Telegram group runs on receiver with no bot note", func(t *testing.T) {
+		scheme := routingTestScheme(t)
+		ens := testCrewEnsemble()
+		writer := testCrewAgent("crew-writer", "writer", "Writer", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "telegram"})
+
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, writer).Build()
+		bus := &recordingEventBus{}
+		cr := &ChannelRouter{Client: cl, EventBus: bus, Log: logr.Discard()}
+
+		cr.handleInbound(context.Background(), inboundEvent(t, channel.InboundMessage{
+			Channel:      "telegram",
+			InstanceName: "crew-writer",
+			SenderID:     "1001",
+			ChatID:       "-2002",
+			Text:         "@alice can you review this?",
+		}))
+
+		var runs sympoziumv1alpha1.AgentRunList
+		if err := cl.List(context.Background(), &runs); err != nil {
+			t.Fatalf("list runs: %v", err)
+		}
+		if len(runs.Items) != 1 || runs.Items[0].Spec.AgentRef != "crew-writer" {
+			t.Fatalf("runs = %+v, want 1 run on crew-writer", runs.Items)
+		}
+		if runs.Items[0].Spec.Task.GetPrompt() != "@alice can you review this?" {
+			t.Errorf("Task = %q", runs.Items[0].Spec.Task.GetPrompt())
+		}
+		if len(outboundTextMessages(t, bus.published)) != 0 {
+			t.Fatalf("spurious notes published for ordinary @username: %+v", bus.published)
+		}
+	})
+
+	t.Run("bare ordinary @username on WhatsApp is not dropped and emits no bot note", func(t *testing.T) {
+		scheme := routingTestScheme(t)
+		ens := testCrewEnsemble()
+		writer := testCrewAgent("crew-writer", "writer", "Writer", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "whatsapp"})
+
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens, writer).Build()
+		bus := &recordingEventBus{}
+		cr := &ChannelRouter{Client: cl, EventBus: bus, Log: logr.Discard()}
+
+		cr.handleInbound(context.Background(), inboundEvent(t, channel.InboundMessage{
+			Channel:      "whatsapp",
+			InstanceName: "crew-writer",
+			SenderID:     "1001",
+			ChatID:       "chat-1",
+			Text:         "@alice",
+		}))
+
+		var runs sympoziumv1alpha1.AgentRunList
+		if err := cl.List(context.Background(), &runs); err != nil {
+			t.Fatalf("list runs: %v", err)
+		}
+		if len(runs.Items) != 1 || runs.Items[0].Spec.AgentRef != "crew-writer" {
+			t.Fatalf("runs = %+v, want 1 run on crew-writer (bare @alice must not be dropped)", runs.Items)
+		}
+		if runs.Items[0].Spec.Task.GetPrompt() != "@alice" {
+			t.Errorf("Task = %q, want @alice", runs.Items[0].Spec.Task.GetPrompt())
+		}
+		if len(outboundTextMessages(t, bus.published)) != 0 {
+			t.Fatalf("spurious notes published for bare @alice: %+v", bus.published)
 		}
 	})
 
@@ -903,9 +1147,12 @@ func TestHandleInbound_EmptyTaskUnknownMentionAndErrors(t *testing.T) {
 	})
 }
 
-func TestEnsembleCRD_ChannelReceiverCELValidation(t *testing.T) {
-	crdPath := filepath.Join("..", "..", "config", "crd", "bases", "sympozium.ai_ensembles.yaml")
-	raw, err := os.ReadFile(crdPath)
+func TestEnsembleCRD_ChannelReceiverCELValidationAndChartSync(t *testing.T) {
+	basePath := filepath.Join("..", "..", "config", "crd", "bases", "sympozium.ai_ensembles.yaml")
+	chartCRDPath := filepath.Join("..", "..", "charts", "sympozium", "crds", "sympozium.ai_ensembles.yaml")
+	crdsChartPath := filepath.Join("..", "..", "charts", "sympozium-crds", "templates", "sympozium.ai_ensembles.yaml")
+
+	raw, err := os.ReadFile(basePath)
 	if err != nil {
 		t.Fatalf("read ensemble CRD: %v", err)
 	}
@@ -915,6 +1162,15 @@ func TestEnsembleCRD_ChannelReceiverCELValidation(t *testing.T) {
 	}
 	if !strings.Contains(content, "self.filter(c, has(c.channelReceiver) && c.channelReceiver).size()") {
 		t.Error("ensemble CRD missing at-most-one channelReceiver CEL validation rule")
+	}
+	for _, copyPath := range []string{chartCRDPath, crdsChartPath} {
+		other, err := os.ReadFile(copyPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", copyPath, err)
+		}
+		if !bytes.Equal(raw, other) {
+			t.Errorf("%s differs from %s; run make manifests", copyPath, basePath)
+		}
 	}
 }
 

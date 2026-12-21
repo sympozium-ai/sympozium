@@ -37,6 +37,8 @@ spec:
       systemPrompt: |
         You turn technical findings into clear, structured documentation and
         summaries.
+      channels:
+        - slack
   relationships:
     - source: lead
       target: researcher

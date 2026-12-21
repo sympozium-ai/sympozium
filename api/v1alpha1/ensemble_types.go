@@ -267,9 +267,8 @@ type AgentConfigSpec struct {
 	// for inbound channel messages sent to the Ensemble. At most one agent
 	// configuration per Ensemble may set this to true; applying an Ensemble with
 	// more than one channelReceiver is rejected at admission by CEL validation.
-	// When no agent configuration sets ChannelReceiver, inbound messages fall
-	// back to the first persona bound to that channel while preserving per-persona
-	// AllowedChats and ChannelConfigs isolation.
+	// When no agent configuration sets ChannelReceiver, inbound messages remain
+	// on the arriving Agent, preserving existing behaviour.
 	// +optional
 	ChannelReceiver bool `json:"channelReceiver,omitempty"`
 
