@@ -350,6 +350,88 @@ func TestResolvePersonaMention(t *testing.T) {
 	}
 }
 
+func TestResolvePersonaMention_ShortTokensAndExactShortNames(t *testing.T) {
+	robotEns := &sympoziumv1alpha1.Ensemble{
+		ObjectMeta: metav1.ObjectMeta{Name: "crew", Namespace: "default"},
+		Spec: sympoziumv1alpha1.EnsembleSpec{
+			AgentConfigs: []sympoziumv1alpha1.AgentConfigSpec{
+				{Name: "lead", DisplayName: "Lead", ChannelReceiver: true, Channels: []string{"slack"}},
+				{Name: "robot", DisplayName: "Robot", Channels: []string{"slack"}},
+			},
+		},
+	}
+	robotAgents := []sympoziumv1alpha1.Agent{
+		*testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"}),
+		*testCrewAgent("crew-robot", "robot", "Robot", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"}),
+	}
+
+	t.Run("3-letter @rob does not trigger near-miss against 5-letter robot", func(t *testing.T) {
+		for _, text := range []string{"@rob can you review this?", "@rob"} {
+			got := resolvePersonaMention(robotEns, "slack", "default", robotAgents, text)
+			if got.Persona != nil || got.UnknownToken != "" || got.ClosestPersona != "" {
+				t.Errorf("text=%q: got %+v, want empty result (ordinary short @rob must not match robot)", text, got)
+			}
+		}
+	})
+
+	t.Run("4-letter near-miss against robot still flags typo", func(t *testing.T) {
+		got := resolvePersonaMention(robotEns, "slack", "default", robotAgents, "@robo check status")
+		if got.Persona != nil || got.UnknownToken != "robo" || got.ClosestPersona != "robot" || !got.UnknownHasTask {
+			t.Errorf("got %+v, want UnknownToken=robo ClosestPersona=robot UnknownHasTask=true", got)
+		}
+	})
+
+	t.Run("isCloseMentionToken requires at least 4 characters in token", func(t *testing.T) {
+		cases := []struct {
+			tok  string
+			cand string
+			want bool
+		}{
+			{tok: "rob", cand: "robot", want: false},
+			{tok: "lea", cand: "lead", want: false},
+			{tok: "op", cand: "ops", want: false},
+			{tok: "robo", cand: "robot", want: true},
+			{tok: "rbot", cand: "robot", want: true},
+			{tok: "leed", cand: "lead", want: true},
+			{tok: "opss", cand: "ops", want: true},
+		}
+		for _, tc := range cases {
+			tokRunes := []rune(tc.tok)
+			candRunes := []rune(tc.cand)
+			dist := levenshteinRunes(tokRunes, candRunes)
+			if got := isCloseMentionToken(tc.tok, tokRunes, tc.cand, candRunes, dist); got != tc.want {
+				t.Errorf("isCloseMentionToken(%q, %q, dist=%d) = %v, want %v", tc.tok, tc.cand, dist, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("exact match for short persona name (< 4 chars) is unaffected", func(t *testing.T) {
+		shortEns := &sympoziumv1alpha1.Ensemble{
+			ObjectMeta: metav1.ObjectMeta{Name: "crew", Namespace: "default"},
+			Spec: sympoziumv1alpha1.EnsembleSpec{
+				AgentConfigs: []sympoziumv1alpha1.AgentConfigSpec{
+					{Name: "lead", DisplayName: "Lead", ChannelReceiver: true, Channels: []string{"slack"}},
+					{Name: "rob", DisplayName: "Rob", Channels: []string{"slack"}},
+				},
+			},
+		}
+		shortAgents := []sympoziumv1alpha1.Agent{
+			*testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"}),
+			*testCrewAgent("crew-rob", "rob", "Rob", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"}),
+		}
+
+		got := resolvePersonaMention(shortEns, "slack", "default", shortAgents, "@rob check status")
+		if got.Persona == nil || got.Persona.Name != "rob" || got.StrippedText != "check status" || got.UnknownToken != "" {
+			t.Errorf("got %+v, want exact match for short persona rob", got)
+		}
+
+		bare := resolvePersonaMention(shortEns, "slack", "default", shortAgents, "@rob")
+		if bare.Persona == nil || bare.Persona.Name != "rob" || bare.StrippedText != "" || bare.UnknownToken != "" {
+			t.Errorf("bare got %+v, want exact match for bare short persona rob", bare)
+		}
+	})
+}
+
 func TestResolveChannelReceiver(t *testing.T) {
 	t.Run("explicit channelReceiver works across channels (Slack and Discord)", func(t *testing.T) {
 		ens := &sympoziumv1alpha1.Ensemble{
@@ -1052,6 +1134,56 @@ func TestHandleInbound_EmptyTaskUnknownMentionAndErrors(t *testing.T) {
 		}
 		if len(outboundTextMessages(t, bus.published)) != 0 {
 			t.Fatalf("spurious notes published for bare @alice: %+v", bus.published)
+		}
+	})
+
+	t.Run("3-letter @rob alongside robot persona runs on receiver with no note and bare @rob is not dropped", func(t *testing.T) {
+		scheme := routingTestScheme(t)
+		ens := &sympoziumv1alpha1.Ensemble{
+			ObjectMeta: metav1.ObjectMeta{Name: "crew", Namespace: "default"},
+			Spec: sympoziumv1alpha1.EnsembleSpec{
+				Enabled: true,
+				AgentConfigs: []sympoziumv1alpha1.AgentConfigSpec{
+					{Name: "lead", DisplayName: "Lead", ChannelReceiver: true, Channels: []string{"slack"}},
+					{Name: "robot", DisplayName: "Robot", Channels: []string{"slack"}},
+				},
+			},
+			Status: sympoziumv1alpha1.EnsembleStatus{
+				InstalledAgentConfigs: []sympoziumv1alpha1.InstalledAgentConfig{
+					{Name: "lead", InstanceName: "crew-lead"},
+					{Name: "robot", InstanceName: "crew-robot"},
+				},
+			},
+		}
+		lead := testCrewAgent("crew-lead", "lead", "Lead", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
+		robot := testCrewAgent("crew-robot", "robot", "Robot", "gpt-4o", sympoziumv1alpha1.ChannelSpec{Type: "slack"})
+
+		for _, text := range []string{"@rob can you take a look?", "@rob"} {
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ens.DeepCopy(), lead.DeepCopy(), robot.DeepCopy()).Build()
+			bus := &recordingEventBus{}
+			cr := &ChannelRouter{Client: cl, EventBus: bus, Log: logr.Discard()}
+
+			cr.handleInbound(context.Background(), inboundEvent(t, channel.InboundMessage{
+				Channel:      "slack",
+				InstanceName: "crew-lead",
+				SenderID:     "U-ALICE",
+				ChatID:       "C123",
+				Text:         text,
+			}))
+
+			var runs sympoziumv1alpha1.AgentRunList
+			if err := cl.List(context.Background(), &runs); err != nil {
+				t.Fatalf("list runs: %v", err)
+			}
+			if len(runs.Items) != 1 || runs.Items[0].Spec.AgentRef != "crew-lead" {
+				t.Fatalf("text=%q: runs = %+v, want 1 run on crew-lead", text, runs.Items)
+			}
+			if runs.Items[0].Spec.Task.GetPrompt() != text {
+				t.Errorf("text=%q: Task = %q, want %q", text, runs.Items[0].Spec.Task.GetPrompt(), text)
+			}
+			if len(outboundTextMessages(t, bus.published)) != 0 {
+				t.Fatalf("text=%q: spurious notes published: %+v", text, bus.published)
+			}
 		}
 	})
 

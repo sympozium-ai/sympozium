@@ -276,7 +276,7 @@ func closestChannelPersona(
 ) (string, bool) {
 	tok := strings.ToLower(strings.TrimSpace(token))
 	tokRunes := []rune(tok)
-	if len(tokRunes) < 3 {
+	if len(tokRunes) < 4 {
 		return "", false
 	}
 
@@ -317,7 +317,7 @@ func closestChannelPersona(
 }
 
 func isCloseMentionToken(tok string, tokRunes []rune, cand string, candRunes []rune, dist int) bool {
-	if dist == 0 {
+	if dist == 0 || len(tokRunes) < 4 {
 		return false
 	}
 	if len(candRunes) >= 3 && len(candRunes) <= 4 && dist == 1 {
@@ -326,7 +326,7 @@ func isCloseMentionToken(tok string, tokRunes []rune, cand string, candRunes []r
 	if len(candRunes) >= 5 && dist <= 2 {
 		return true
 	}
-	if len(tokRunes) >= 4 && len(candRunes) >= 4 && (strings.HasPrefix(cand, tok) || strings.HasPrefix(tok, cand)) {
+	if len(candRunes) >= 4 && (strings.HasPrefix(cand, tok) || strings.HasPrefix(tok, cand)) {
 		return true
 	}
 	return false
