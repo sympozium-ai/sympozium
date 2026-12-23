@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -239,24 +240,59 @@ func (cr *ChannelRouter) handleInbound(ctx context.Context, event *eventbus.Even
 		return
 	}
 
-	var inst *sympoziumv1alpha1.Agent
+	var arrivingInst *sympoziumv1alpha1.Agent
 	for i := range instances.Items {
 		if instances.Items[i].Name == msg.InstanceName {
-			inst = &instances.Items[i]
+			arrivingInst = &instances.Items[i]
 			break
 		}
 	}
-	if inst == nil {
+	if arrivingInst == nil {
 		cr.Log.Info("Agent not found for channel message", "instance", msg.InstanceName)
 		return
 	}
 
-	// Enforce channel access control before creating an AgentRun.
-	if allowed, denyMsg := checkChannelAccess(inst, &msg); !allowed {
+	// Fetch the owning Ensemble once so receiver resolution, @mention lookup,
+	// and unknown-mention notes all share a consistent snapshot.
+	var ens *sympoziumv1alpha1.Ensemble
+	if ensembleName := arrivingInst.Labels["sympozium.ai/ensemble"]; ensembleName != "" {
+		var pack sympoziumv1alpha1.Ensemble
+		err := cr.Client.Get(ctx, client.ObjectKey{Namespace: arrivingInst.Namespace, Name: ensembleName}, &pack)
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				cr.Log.Error(err, "failed to get Ensemble for channel routing",
+					"ensemble", ensembleName, "instance", arrivingInst.Name)
+				return
+			}
+		} else {
+			ens = &pack
+		}
+	}
+
+	// Resolve the front-door receiver for this Ensemble. Access control and
+	// trigger/mute rules always run on the front door before any @mention
+	// delegation so mentioning another persona can never bypass them.
+	frontDoor := resolveChannelReceiver(ens, msg.Channel, arrivingInst, instances.Items)
+	if frontDoor.Name != arrivingInst.Name {
+		if allowed, denyMsg := checkChannelAccess(arrivingInst, &msg); !allowed {
+			span.SetAttributes(attribute.Bool("sympozium.access.denied", true))
+			recordChannelAccess(ctx, "denied", msg.Channel, arrivingInst.Name)
+			cr.Log.Info("Channel message denied by access control",
+				"instance", arrivingInst.Name, "channel", msg.Channel,
+				"senderId", msg.SenderID, "chatId", msg.ChatID)
+			if denyMsg != "" {
+				cr.sendDenialResponse(ctx, msg, denyMsg)
+			}
+			return
+		}
+	}
+
+	// Enforce channel access control on the front door before creating an AgentRun.
+	if allowed, denyMsg := checkChannelAccess(frontDoor, &msg); !allowed {
 		span.SetAttributes(attribute.Bool("sympozium.access.denied", true))
-		recordChannelAccess(ctx, "denied", msg.Channel, msg.InstanceName)
+		recordChannelAccess(ctx, "denied", msg.Channel, frontDoor.Name)
 		cr.Log.Info("Channel message denied by access control",
-			"instance", msg.InstanceName, "channel", msg.Channel,
+			"instance", frontDoor.Name, "channel", msg.Channel,
 			"senderId", msg.SenderID, "chatId", msg.ChatID)
 		if denyMsg != "" {
 			cr.sendDenialResponse(ctx, msg, denyMsg)
@@ -264,61 +300,134 @@ func (cr *ChannelRouter) handleInbound(ctx context.Context, event *eventbus.Even
 		return
 	}
 	// Complementary positive signal so denial rate = denied / (allowed+denied).
-	recordChannelAccess(ctx, "allowed", msg.Channel, msg.InstanceName)
+	recordChannelAccess(ctx, "allowed", msg.Channel, frontDoor.Name)
 
-	// Evaluate stop/start keyword triggers (mute state, reactions).
+	// Evaluate stop/start keyword triggers (mute state, reactions) on the front door.
 	// Returns false when the message must not be turned into an AgentRun.
-	if !cr.applyTriggers(ctx, span, inst, msg) {
+	if !cr.applyTriggers(ctx, span, frontDoor, msg) {
 		return
 	}
 
-	// Resolve model configuration from the Agent (same logic as TUI).
-	provider := resolveProvider(inst)
-	authSecret := resolveAuthSecret(inst)
+	targetInst := frontDoor
+	taskText := msg.Text
+
+	// Route @<name> / @<displayName> mentions to the addressed Ensemble persona
+	// after front-door authorization has succeeded, verifying the target
+	// persona's own channel binding and channel access rules before delegating.
+	if ens != nil {
+		mention := resolvePersonaMention(ens, msg.Channel, arrivingInst.Namespace, instances.Items, msg.Text)
+		switch {
+		case mention.Persona != nil:
+			if !hasTaskContent(mention.StrippedText) {
+				cr.Log.Info("Skipping channel message with empty task after @mention",
+					"instance", frontDoor.Name, "targetPersona", mention.Persona.Name, "channel", msg.Channel)
+				return
+			}
+			taskText = mention.StrippedText
+			delegateName := personaInstanceName(ens, mention.Persona.Name)
+			delegateInst := findAgentByName(instances.Items, arrivingInst.Namespace, delegateName)
+			switch {
+			case delegateInst == nil:
+				cr.Log.Info("Mentioned persona agent not installed; falling back to receiver",
+					"ensemble", ens.Name, "persona", mention.Persona.Name,
+					"expectedInstance", delegateName, "receiver", frontDoor.Name)
+				cr.sendRoutingNote(ctx, msg, frontDoor, fmt.Sprintf(
+					"Persona @%s is not currently installed — handling with %s.",
+					mention.Persona.Name, resolveAgentDisplayName(frontDoor),
+				))
+			case delegateInst.Name == frontDoor.Name:
+				targetInst = frontDoor
+			case !personaBoundToChannel(mention.Persona, delegateInst, msg.Channel):
+				cr.Log.Info("Mentioned persona is not bound to channel; falling back to receiver",
+					"ensemble", ens.Name, "persona", mention.Persona.Name,
+					"channel", msg.Channel, "receiver", frontDoor.Name)
+				cr.sendRoutingNote(ctx, msg, frontDoor, fmt.Sprintf(
+					"Persona @%s is not bound to %s — handling with %s.",
+					mention.Persona.Name, msg.Channel, resolveAgentDisplayName(frontDoor),
+				))
+			default:
+				if allowed, _ := checkChannelAccess(delegateInst, &msg); !allowed {
+					cr.Log.Info("Mentioned persona access control denied message; falling back to receiver",
+						"ensemble", ens.Name, "persona", mention.Persona.Name,
+						"channel", msg.Channel, "senderId", msg.SenderID, "chatId", msg.ChatID,
+						"receiver", frontDoor.Name)
+					cr.sendRoutingNote(ctx, msg, frontDoor, fmt.Sprintf(
+						"Persona @%s is not allowed for this %s chat or sender — handling with %s.",
+						mention.Persona.Name, msg.Channel, resolveAgentDisplayName(frontDoor),
+					))
+				} else {
+					targetInst = delegateInst
+				}
+			}
+		case mention.UnknownToken != "":
+			available := formatAvailablePersonasForChannel(ens, msg.Channel, arrivingInst.Namespace, instances.Items)
+			cr.sendRoutingNote(ctx, msg, frontDoor, unknownPersonaNote(mention.UnknownToken, mention.ClosestPersona, available, frontDoor, mention.UnknownHasTask))
+			if !mention.UnknownHasTask {
+				cr.Log.Info("Skipping channel message with bare near-miss unknown @mention",
+					"instance", frontDoor.Name, "mention", mention.UnknownToken, "channel", msg.Channel)
+				return
+			}
+		}
+	}
+
+	// Resolve model configuration from the target Agent (same logic as TUI).
+	provider := resolveProvider(targetInst)
+	authSecret := resolveAuthSecret(targetInst)
+
+	annotations := map[string]string{
+		"sympozium.ai/reply-channel":      msg.Channel,
+		"sympozium.ai/reply-chat-id":      msg.ChatID,
+		"sympozium.ai/reply-thread-id":    msg.ThreadID,
+		"sympozium.ai/reply-message-ts":   msg.Metadata["ts"],
+		"sympozium.ai/reply-instance":     msg.InstanceName,
+		"sympozium.ai/sender-name":        msg.SenderName,
+		"sympozium.ai/sender-id":          msg.SenderID,
+		"sympozium.ai/agent-display-name": resolveAgentDisplayName(targetInst),
+	}
+	if targetInst.Name != frontDoor.Name {
+		annotations["sympozium.ai/routed-from"] = frontDoor.Name
+		span.SetAttributes(
+			attribute.String("sympozium.routing.front_door", frontDoor.Name),
+			attribute.String("sympozium.routing.target", targetInst.Name),
+			attribute.Bool("sympozium.routing.delegated", true),
+		)
+	}
 
 	// Create an AgentRun for the inbound message.
 	run := &sympoziumv1alpha1.AgentRun{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: msg.InstanceName + "-ch-",
-			Namespace:    inst.Namespace,
+			GenerateName: targetInst.Name + "-ch-",
+			Namespace:    targetInst.Namespace,
 			Labels: map[string]string{
-				"sympozium.ai/instance":       msg.InstanceName,
+				"sympozium.ai/instance":       targetInst.Name,
 				"sympozium.ai/source":         "channel",
 				"sympozium.ai/source-channel": msg.Channel,
 			},
-			Annotations: map[string]string{
-				"sympozium.ai/reply-channel":      msg.Channel,
-				"sympozium.ai/reply-chat-id":      msg.ChatID,
-				"sympozium.ai/reply-thread-id":    msg.ThreadID,
-				"sympozium.ai/reply-message-ts":   msg.Metadata["ts"],
-				"sympozium.ai/sender-name":        msg.SenderName,
-				"sympozium.ai/sender-id":          msg.SenderID,
-				"sympozium.ai/agent-display-name": resolveAgentDisplayName(inst),
-			},
+			Annotations: annotations,
 		},
 		Spec: sympoziumv1alpha1.AgentRunSpec{
-			AgentRef:   msg.InstanceName,
+			AgentRef:   targetInst.Name,
 			AgentID:    "primary",
 			SessionKey: sessionkey.ForChannel(msg.Channel, msg.ChatID, msg.ThreadID),
-			Task:       sympoziumv1alpha1.NewStringTask(msg.Text),
+			Task:       sympoziumv1alpha1.NewStringTask(taskText),
 			Model: sympoziumv1alpha1.ModelSpec{
 				Provider:                 provider,
-				Model:                    inst.Spec.Agents.Default.Model,
-				BaseURL:                  inst.Spec.Agents.Default.BaseURL,
+				Model:                    targetInst.Spec.Agents.Default.Model,
+				BaseURL:                  targetInst.Spec.Agents.Default.BaseURL,
 				AuthSecretRef:            authSecret,
-				ProviderHeaders:          inst.Spec.Agents.Default.ProviderHeaders,
-				ProviderHeadersSecretRef: inst.Spec.Agents.Default.ProviderHeadersSecretRef,
-				NodeSelector:             inst.Spec.Agents.Default.NodeSelector,
+				ProviderHeaders:          targetInst.Spec.Agents.Default.ProviderHeaders,
+				ProviderHeadersSecretRef: targetInst.Spec.Agents.Default.ProviderHeadersSecretRef,
+				NodeSelector:             targetInst.Spec.Agents.Default.NodeSelector,
 			},
-			Skills:           inst.Spec.Skills,
-			Timeout:          inst.Spec.Agents.Default.ParseRunTimeout(),
-			ImagePullSecrets: inst.Spec.ImagePullSecrets,
-			Lifecycle:        inst.Spec.Agents.Default.Lifecycle,
-			Tolerations:      inst.Spec.Agents.Default.Tolerations,
-			SystemPrompt:     memorySystemPrompt(inst),
-			Volumes:          inst.Spec.Volumes,
-			VolumeMounts:     inst.Spec.VolumeMounts,
-			Env:              inst.Spec.Agents.Default.Env,
+			Skills:           targetInst.Spec.Skills,
+			Timeout:          targetInst.Spec.Agents.Default.ParseRunTimeout(),
+			ImagePullSecrets: targetInst.Spec.ImagePullSecrets,
+			Lifecycle:        targetInst.Spec.Agents.Default.Lifecycle,
+			Tolerations:      targetInst.Spec.Agents.Default.Tolerations,
+			SystemPrompt:     memorySystemPrompt(targetInst),
+			Volumes:          targetInst.Spec.Volumes,
+			VolumeMounts:     targetInst.Spec.VolumeMounts,
+			Env:              targetInst.Spec.Agents.Default.Env,
 		},
 	}
 
@@ -329,11 +438,11 @@ func (cr *ChannelRouter) handleInbound(ctx context.Context, event *eventbus.Even
 		run.Annotations["otel.dev/traceparent"] = fmt.Sprintf("00-%s-%s-01", sc.TraceID().String(), sc.SpanID().String())
 	}
 
-	if err := applyAgentExecutionDefaults(inst, run); err != nil {
+	if err := applyAgentExecutionDefaults(targetInst, run); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		cr.Log.Error(err, "agent execution defaults incompatible with channel dispatch",
-			"instance", msg.InstanceName, "channel", msg.Channel)
+			"instance", targetInst.Name, "channel", msg.Channel)
 		return
 	}
 
@@ -341,14 +450,14 @@ func (cr *ChannelRouter) handleInbound(ctx context.Context, event *eventbus.Even
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		cr.Log.Error(err, "failed to create AgentRun from channel message",
-			"instance", msg.InstanceName, "channel", msg.Channel)
+			"instance", targetInst.Name, "channel", msg.Channel)
 		return
 	}
 
 	span.SetAttributes(attribute.String("sympozium.agentrun.name", run.Name))
 	cr.Log.Info("Created AgentRun from channel message",
 		"run", run.Name,
-		"instance", msg.InstanceName,
+		"instance", targetInst.Name,
 		"channel", msg.Channel,
 	)
 }
@@ -470,7 +579,7 @@ func (cr *ChannelRouter) handleCompleted(ctx context.Context, event *eventbus.Ev
 	}
 
 	outEvent, err := eventbus.NewEvent(eventbus.TopicChannelMessageSend, map[string]string{
-		"instanceName": instanceName,
+		"instanceName": replyInstanceForRun(run, instanceName),
 		"channel":      replyChannel,
 	}, outMsg)
 	if err != nil {
@@ -577,7 +686,7 @@ func (cr *ChannelRouter) handleFailed(ctx context.Context, event *eventbus.Event
 	}
 
 	outEvent, err := eventbus.NewEvent(eventbus.TopicChannelMessageSend, map[string]string{
-		"instanceName": instanceName,
+		"instanceName": replyInstanceForRun(run, instanceName),
 		"channel":      replyChannel,
 	}, outMsg)
 	if err != nil {
@@ -649,6 +758,18 @@ func displayNameForReply(run *sympoziumv1alpha1.AgentRun) string {
 	return run.Spec.AgentRef
 }
 
+// replyInstanceForRun returns the channel pod instance name that should
+// deliver an outbound reply for run. When an inbound message was routed from a
+// front-door channel pod to a different Ensemble persona, sympozium.ai/reply-instance
+// preserves the originating channel pod so its SubscribeOutbound filter delivers
+// the reply even when the delegated persona has no channel pod of its own.
+func replyInstanceForRun(run *sympoziumv1alpha1.AgentRun, fallbackInstance string) string {
+	if inst := strings.TrimSpace(run.Annotations["sympozium.ai/reply-instance"]); inst != "" {
+		return inst
+	}
+	return fallbackInstance
+}
+
 // checkChannelAccess evaluates access control rules for the channel that
 // produced this message. Returns (allowed, denyMessage).
 func checkChannelAccess(
@@ -692,6 +813,22 @@ func (cr *ChannelRouter) sendDenialResponse(ctx context.Context, msg channelpkg.
 		ChatID:  msg.ChatID,
 		Text:    text,
 	}, "denial response")
+}
+
+// sendRoutingNote sends a short informational note (e.g. unknown @persona
+// fallback) back into the originating thread via the receiving channel pod.
+func (cr *ChannelRouter) sendRoutingNote(ctx context.Context, msg channelpkg.InboundMessage, receiver *sympoziumv1alpha1.Agent, text string) {
+	out := channelpkg.OutboundMessage{
+		Channel:  msg.Channel,
+		ChatID:   msg.ChatID,
+		ThreadID: msg.ThreadID,
+		Text:     text,
+		Username: resolveAgentDisplayName(receiver),
+	}
+	if ts := msg.Metadata["ts"]; ts != "" {
+		out.Metadata = map[string]string{"replyToTS": ts}
+	}
+	cr.publishOutbound(ctx, msg.InstanceName, out, "routing note")
 }
 
 // emitReaction publishes a per-channel reaction (delegated to

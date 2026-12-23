@@ -339,6 +339,7 @@ func (r *AgentRunReconciler) createRetryRun(
 		"sympozium.ai/reply-chat-id",
 		"sympozium.ai/reply-thread-id",
 		"sympozium.ai/reply-message-ts",
+		"sympozium.ai/reply-instance",
 		"sympozium.ai/sender-name",
 		"sympozium.ai/sender-id",
 		"sympozium.ai/agent-display-name",
