@@ -138,7 +138,7 @@ func (r *HarnessSessionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{RequeueAfter: harnessSessionFailedRequeue}, nil
 	}
 
-	if err := r.reconcileStateClaim(ctx, &session, agent); err != nil {
+	if err := r.reconcileStateClaim(ctx, &session, agent, runtime); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.reconcileDeployment(ctx, &session, agent, runtime); err != nil {
@@ -266,6 +266,9 @@ func (r *HarnessSessionReconciler) resolveInputs(ctx context.Context, session *s
 	}
 	if runtime.Spec.ContractVersion != "v1alpha2" || runtime.Spec.Session == nil || runtime.Spec.Session.Protocol != "openai-chat" || runtime.Spec.Session.Port == 0 {
 		return nil, nil, fmt.Sprintf("AgentRuntime %q does not declare the v1alpha2 openai-chat session contract", runtime.Name), nil
+	}
+	if runtime.Spec.HomeSizeLimit != nil && runtime.Spec.HomeSizeLimit.Sign() <= 0 {
+		return nil, nil, fmt.Sprintf("AgentRuntime %q has invalid spec.homeSizeLimit %q: must be greater than zero", runtime.Name, runtime.Spec.HomeSizeLimit.String()), nil
 	}
 	if agent.Spec.Execution != nil && agent.Spec.Execution.ModelConnectionRef != "" {
 		model, revision, err := modelconnection.ResolveHarness(ctx, r.Client, session.Namespace, agent.Spec.Execution.ModelConnectionRef, agent.Spec.Agents.Default.Model)
@@ -444,7 +447,7 @@ func firstNonEmpty(values ...string) string {
 // generated provider config beneath HOME, so the claim is mounted over /tmp.
 // Stopping a session deliberately removes only compute/network resources; the
 // claim remains owned by the HarnessSession and is deleted only with the CR.
-func (r *HarnessSessionReconciler) reconcileStateClaim(ctx context.Context, session *sympoziumv1alpha1.HarnessSession, agent *sympoziumv1alpha1.Agent) error {
+func (r *HarnessSessionReconciler) reconcileStateClaim(ctx context.Context, session *sympoziumv1alpha1.HarnessSession, agent *sympoziumv1alpha1.Agent, runtime *sympoziumv1alpha1.AgentRuntime) error {
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: sessionWorkloadName(session), Namespace: session.Namespace}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, claim, func() error {
 		if err := controllerutil.SetControllerReference(session, claim, r.Scheme); err != nil {
@@ -460,8 +463,12 @@ func (r *HarnessSessionReconciler) reconcileStateClaim(ctx context.Context, sess
 		// spec at creation only, so an operator who expanded the volume is not
 		// fought by a reconcile that tries to shrink it back.
 		if claim.CreationTimestamp.IsZero() {
+			storageSize := resource.MustParse(harnessSessionStateClaimSize)
+			if runtime != nil && runtime.Spec.HomeSizeLimit != nil && runtime.Spec.HomeSizeLimit.Sign() > 0 {
+				storageSize = runtime.Spec.HomeSizeLimit.DeepCopy()
+			}
 			claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
-			claim.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(harnessSessionStateClaimSize)}
+			claim.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: storageSize}
 		}
 		return nil
 	})

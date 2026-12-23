@@ -529,3 +529,50 @@ func TestHarnessSessionOriginRefusalKeepsRunningWorkload(t *testing.T) {
 		t.Fatalf("pinned session did not resume: phase=%s conditions=%+v", got.Status.Phase, got.Status.Conditions)
 	}
 }
+
+func TestHarnessSessionAppliesRuntimeHomeSizeLimit(t *testing.T) {
+	scheme := harnessSessionTestScheme(t)
+	agent := &sympoziumv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "analyst", Namespace: "default"}, Spec: sympoziumv1alpha1.AgentSpec{AuthRefs: []sympoziumv1alpha1.SecretRef{{Provider: "openai-compatible", Secret: "model-key"}}}}
+	rt := readySessionRuntime()
+	qty := resource.MustParse("2Gi")
+	rt.Spec.HomeSizeLimit = &qty
+	session := &sympoziumv1alpha1.HarnessSession{ObjectMeta: metav1.ObjectMeta{Name: "analyst-session", Namespace: "default"}, Spec: sympoziumv1alpha1.HarnessSessionSpec{AgentRef: "analyst", RuntimeRef: "pi-session"}}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(session).WithObjects(agent, rt, pinnedSessionModelKey(), session).Build()
+	r := &HarnessSessionReconciler{Client: cl, Scheme: scheme}
+	key := types.NamespacedName{Name: session.Name, Namespace: session.Namespace}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var got corev1.PersistentVolumeClaim
+	if err := cl.Get(context.Background(), key, &got); err != nil {
+		t.Fatal(err)
+	}
+	if gotSize := got.Spec.Resources.Requests.Storage().String(); gotSize != "2Gi" {
+		t.Fatalf("session state PVC storage = %s, want 2Gi from AgentRuntime.spec.homeSizeLimit", gotSize)
+	}
+}
+
+func TestHarnessSessionRejectsNonPositiveRuntimeHomeSizeLimit(t *testing.T) {
+	scheme := harnessSessionTestScheme(t)
+	agent := &sympoziumv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "analyst", Namespace: "default"}, Spec: sympoziumv1alpha1.AgentSpec{AuthRefs: []sympoziumv1alpha1.SecretRef{{Provider: "openai-compatible", Secret: "model-key"}}}}
+	rt := readySessionRuntime()
+	zero := resource.MustParse("0")
+	rt.Spec.HomeSizeLimit = &zero
+	session := &sympoziumv1alpha1.HarnessSession{ObjectMeta: metav1.ObjectMeta{Name: "analyst-session", Namespace: "default"}, Spec: sympoziumv1alpha1.HarnessSessionSpec{AgentRef: "analyst", RuntimeRef: "pi-session"}}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(session).WithObjects(agent, rt, pinnedSessionModelKey(), session).Build()
+	r := &HarnessSessionReconciler{Client: cl, Scheme: scheme}
+	key := types.NamespacedName{Name: session.Name, Namespace: session.Namespace}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var got sympoziumv1alpha1.HarnessSession
+	if err := cl.Get(context.Background(), key, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != "Failed" {
+		t.Fatalf("session phase = %q, want Failed for non-positive homeSizeLimit", got.Status.Phase)
+	}
+	if err := cl.Get(context.Background(), key, &corev1.PersistentVolumeClaim{}); err == nil {
+		t.Fatal("state PVC was created despite invalid runtime homeSizeLimit")
+	}
+}

@@ -301,6 +301,20 @@ spec:
                   (e.g. "v1alpha1"). Adapters must fail closed on versions they do not
                   understand.
                 type: string
+              homeSizeLimit:
+                anyOf:
+                - type: integer
+                - type: string
+                description: |-
+                  HomeSizeLimit bounds the writable HOME volume mounted into harness pods
+                  (for example "512Mi" or "1Gi"). On one-shot AgentRuns this overrides the
+                  emptyDir sizeLimit (default 256Mi) and, when in-place gate resume uses a
+                  run-owned HOME PVC, sizes that PVC (default 1Gi). On persistent
+                  HarnessSessions this sets the initial state PVC storage request backing
+                  HOME (default 1Gi); existing claims are never shrunk. Must be greater
+                  than zero when set.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
               image:
                 description: |-
                   Image is the digest-pinned OCI reference that becomes the pod's primary

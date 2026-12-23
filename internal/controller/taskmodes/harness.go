@@ -44,8 +44,9 @@ const (
 // $HOME/.config and $HOME/.cache; the answer is an emptyDir, never a relaxed
 // security context.
 const (
-	harnessHomeVolume = "harness-home"
-	harnessHomePath   = "/home/agent"
+	harnessHomeVolume           = "harness-home"
+	harnessHomePath             = "/home/agent"
+	defaultHarnessHomeSizeLimit = "256Mi"
 )
 
 // The three /ipc paths a harness gets: read the task, read the skip marker,
@@ -114,6 +115,13 @@ const (
 	// way the HarnessSession path already does. Absent when the runtime leaves
 	// resources unset, in which case the platform defaults apply.
 	harnessParamResources = "resources"
+	// harnessParamHomeSizeLimit carries the runtime's writable HOME volume size
+	// limit as a Kubernetes quantity string. It is set solely by
+	// NormalizeHarnessTask from AgentRuntime.spec.homeSizeLimit; caller-supplied
+	// values are dropped. Absent when the runtime leaves homeSizeLimit unset,
+	// in which case one-shot emptyDir HOME defaults to 256Mi and in-place
+	// resume PVC HOME defaults to 1Gi.
+	harnessParamHomeSizeLimit = "homeSizeLimit"
 )
 
 // HarnessHandler is the TaskModeHandler for harness mode. It leaves the
@@ -266,7 +274,10 @@ func (h *HarnessHandler) OverrideAgentContainer(task *sympoziumv1alpha1.TaskSpec
 		return nil, err
 	}
 
-	homeSizeLimit := resource.MustParse("256Mi")
+	homeSizeLimit, ok := HarnessHomeSizeLimit(task)
+	if !ok {
+		homeSizeLimit = resource.MustParse(defaultHarnessHomeSizeLimit)
+	}
 	return &AgentContainerOverride{
 		Image:      image,
 		Args:       args,
@@ -348,6 +359,25 @@ func HarnessRuntimeRef(task *sympoziumv1alpha1.TaskSpec) string {
 	return strings.TrimSpace(task.Parameters[harnessParamRuntime])
 }
 
+// HarnessHomeSizeLimit returns the runtime-configured writable HOME size limit
+// carried on a normalized harness task, or (zero, false) when unset, invalid,
+// or not a harness task. NormalizeHarnessTask strips caller-supplied values so
+// only AgentRuntime.spec.homeSizeLimit can populate this parameter.
+func HarnessHomeSizeLimit(task *sympoziumv1alpha1.TaskSpec) (resource.Quantity, bool) {
+	if task == nil || task.IsString() || task.GetMode() != Harness {
+		return resource.Quantity{}, false
+	}
+	raw := strings.TrimSpace(task.Parameters[harnessParamHomeSizeLimit])
+	if raw == "" {
+		return resource.Quantity{}, false
+	}
+	qty, err := resource.ParseQuantity(raw)
+	if err != nil || qty.Sign() <= 0 {
+		return resource.Quantity{}, false
+	}
+	return qty, true
+}
+
 // HarnessPrompt returns a harness task's prompt, or "" for any other task.
 func HarnessPrompt(task *sympoziumv1alpha1.TaskSpec) string {
 	if task == nil || task.IsString() || task.GetMode() != Harness {
@@ -417,7 +447,7 @@ func NormalizeHarnessTask(namespace string, task *sympoziumv1alpha1.TaskSpec, ge
 	}
 	runtimeName := strings.TrimSpace(task.Parameters[harnessParamRuntime])
 	if runtimeName == "" {
-		return withoutCallerResources(task), nil
+		return withoutCallerRuntimeOverrides(task), nil
 	}
 
 	rt, err := getRuntime(namespace, runtimeName)
@@ -437,13 +467,16 @@ func NormalizeHarnessTask(namespace string, task *sympoziumv1alpha1.TaskSpec, ge
 	if rt.Spec.ContractVersion != HarnessContractVersion {
 		return nil, fmt.Errorf("harness: runtime %q uses contract %q, but AgentRuns require %q", runtimeName, rt.Spec.ContractVersion, HarnessContractVersion)
 	}
+	if rt.Spec.HomeSizeLimit != nil && rt.Spec.HomeSizeLimit.Sign() <= 0 {
+		return nil, fmt.Errorf("harness: runtime %q has invalid spec.homeSizeLimit %q: must be greater than zero", runtimeName, rt.Spec.HomeSizeLimit.String())
+	}
 
 	normalized := *task
-	params := make(map[string]string, len(task.Parameters)+2)
+	params := make(map[string]string, len(task.Parameters)+3)
 	for k, v := range task.Parameters {
-		// The runtime reference is resolved here, and resources may only come
-		// from the runtime below, never from the run author.
-		if k == harnessParamRuntime || k == harnessParamResources {
+		// The runtime reference is resolved here, and resources and HOME size
+		// limits may only come from the runtime below, never from the run author.
+		if k == harnessParamRuntime || k == harnessParamResources || k == harnessParamHomeSizeLimit {
 			continue
 		}
 		params[k] = v
@@ -457,22 +490,28 @@ func NormalizeHarnessTask(namespace string, task *sympoziumv1alpha1.TaskSpec, ge
 			params[harnessParamResources] = string(enc)
 		}
 	}
+	if rt.Spec.HomeSizeLimit != nil {
+		params[harnessParamHomeSizeLimit] = rt.Spec.HomeSizeLimit.String()
+	}
 	normalized.Parameters = params
 	return &normalized, nil
 }
 
-// withoutCallerResources drops a resources parameter the run author set on a
-// harness task that names no runtime. Only an AgentRuntime may size the agent
-// container, so the parameter is accepted solely when NormalizeHarnessTask
-// writes it from rt.Spec.Resources.
-func withoutCallerResources(task *sympoziumv1alpha1.TaskSpec) *sympoziumv1alpha1.TaskSpec {
-	if _, present := task.Parameters[harnessParamResources]; !present {
+// withoutCallerRuntimeOverrides drops runtime-only sizing parameters
+// (resources, homeSizeLimit) that a run author set on a harness task naming no
+// runtime. Only an AgentRuntime may size the agent container or its writable
+// HOME volume, so those parameters are accepted solely when NormalizeHarnessTask
+// writes them from the runtime spec.
+func withoutCallerRuntimeOverrides(task *sympoziumv1alpha1.TaskSpec) *sympoziumv1alpha1.TaskSpec {
+	_, hasResources := task.Parameters[harnessParamResources]
+	_, hasHomeSize := task.Parameters[harnessParamHomeSizeLimit]
+	if !hasResources && !hasHomeSize {
 		return task
 	}
 	normalized := *task
 	params := make(map[string]string, len(task.Parameters))
 	for k, v := range task.Parameters {
-		if k != harnessParamResources {
+		if k != harnessParamResources && k != harnessParamHomeSizeLimit {
 			params[k] = v
 		}
 	}

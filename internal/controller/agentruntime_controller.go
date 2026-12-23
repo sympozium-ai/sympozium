@@ -95,6 +95,10 @@ func (r *AgentRuntimeReconciler) validate(runtime *sympoziumv1alpha1.AgentRuntim
 		}
 	}
 
+	if runtime.Spec.HomeSizeLimit != nil && runtime.Spec.HomeSizeLimit.Sign() <= 0 {
+		return "", fmt.Sprintf("spec.homeSizeLimit must be greater than zero; got %q", runtime.Spec.HomeSizeLimit.String())
+	}
+
 	return digest, ""
 }
 

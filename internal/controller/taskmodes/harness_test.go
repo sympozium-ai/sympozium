@@ -1021,3 +1021,158 @@ func TestNormalizeHarnessTask_DropsCallerResources(t *testing.T) {
 		t.Error("NormalizeHarnessTask mutated the caller's task parameters")
 	}
 }
+
+// NormalizeHarnessTask carries AgentRuntime.spec.homeSizeLimit into the
+// normalized task so OverrideAgentContainer sizes the harness-home emptyDir
+// accordingly. Leaving homeSizeLimit unset keeps the 256Mi default.
+func TestNormalizeHarnessTask_CarriesAndAppliesHomeSizeLimit(t *testing.T) {
+	qty := resource.MustParse("1Gi")
+	rt := readyRuntime("codex-v1", "persona")
+	rt.Spec.HomeSizeLimit = &qty
+	get := func(ns, name string) (*sympoziumv1alpha1.AgentRuntime, error) {
+		if name == "codex-v1" {
+			return rt, nil
+		}
+		return readyRuntime(name, "persona"), nil
+	}
+
+	task := &sympoziumv1alpha1.TaskSpec{
+		Mode:       Harness,
+		Parameters: map[string]string{harnessParamPrompt: "do it", harnessParamRuntime: "codex-v1"},
+	}
+	got, err := NormalizeHarnessTask("default", task, get)
+	if err != nil {
+		t.Fatalf("NormalizeHarnessTask returned error: %v", err)
+	}
+	if raw := got.Parameters[harnessParamHomeSizeLimit]; raw != "1Gi" {
+		t.Fatalf("normalized homeSizeLimit = %q, want 1Gi", raw)
+	}
+	size, ok := HarnessHomeSizeLimit(got)
+	if !ok || size.String() != "1Gi" {
+		t.Fatalf("HarnessHomeSizeLimit = (%s, %v), want (1Gi, true)", size.String(), ok)
+	}
+	override, err := NewHarnessHandler().OverrideAgentContainer(got)
+	if err != nil {
+		t.Fatalf("OverrideAgentContainer returned error: %v", err)
+	}
+	if len(override.Volumes) != 1 || override.Volumes[0].EmptyDir == nil || override.Volumes[0].EmptyDir.SizeLimit == nil {
+		t.Fatalf("harness-home emptyDir missing SizeLimit: %+v", override.Volumes)
+	}
+	if gotLimit := override.Volumes[0].EmptyDir.SizeLimit.String(); gotLimit != "1Gi" {
+		t.Errorf("harness-home SizeLimit = %s, want 1Gi", gotLimit)
+	}
+
+	// Unset homeSizeLimit omits the parameter and falls back to 256Mi.
+	defaultTask := &sympoziumv1alpha1.TaskSpec{
+		Mode:       Harness,
+		Parameters: map[string]string{harnessParamPrompt: "do it", harnessParamRuntime: "default-rt"},
+	}
+	gotDefault, err := NormalizeHarnessTask("default", defaultTask, get)
+	if err != nil {
+		t.Fatalf("NormalizeHarnessTask(default): %v", err)
+	}
+	if _, present := gotDefault.Parameters[harnessParamHomeSizeLimit]; present {
+		t.Errorf("normalized task unexpectedly set homeSizeLimit when runtime left it unset")
+	}
+	if _, ok := HarnessHomeSizeLimit(gotDefault); ok {
+		t.Errorf("HarnessHomeSizeLimit = true when unset, want false")
+	}
+	defaultOverride, err := NewHarnessHandler().OverrideAgentContainer(gotDefault)
+	if err != nil {
+		t.Fatalf("OverrideAgentContainer(default): %v", err)
+	}
+	if gotLimit := defaultOverride.Volumes[0].EmptyDir.SizeLimit.String(); gotLimit != "256Mi" {
+		t.Errorf("default harness-home SizeLimit = %s, want 256Mi", gotLimit)
+	}
+}
+
+// A homeSizeLimit parameter supplied by a run author never sizes the pod: it is
+// dropped on both the runtime path (when unset on the runtime) and the inline
+// image path, without mutating the caller's task.
+func TestNormalizeHarnessTask_DropsCallerHomeSizeLimit(t *testing.T) {
+	runtimes := map[string]*sympoziumv1alpha1.AgentRuntime{"codex-v1": readyRuntime("codex-v1", "persona")}
+	get := func(ns, name string) (*sympoziumv1alpha1.AgentRuntime, error) {
+		return runtimes[name], nil
+	}
+
+	withRuntime := &sympoziumv1alpha1.TaskSpec{
+		Mode: Harness,
+		Parameters: map[string]string{
+			harnessParamPrompt:        "do it",
+			harnessParamRuntime:       "codex-v1",
+			harnessParamHomeSizeLimit: "64Gi",
+		},
+	}
+	got, err := NormalizeHarnessTask("default", withRuntime, get)
+	if err != nil {
+		t.Fatalf("NormalizeHarnessTask(runtime): %v", err)
+	}
+	if raw, present := got.Parameters[harnessParamHomeSizeLimit]; present {
+		t.Errorf("caller homeSizeLimit survived a runtime without homeSizeLimit: %s", raw)
+	}
+
+	inline := &sympoziumv1alpha1.TaskSpec{
+		Mode: Harness,
+		Parameters: map[string]string{
+			harnessParamPrompt:        "do it",
+			harnessParamImage:         harnessTestImage,
+			harnessParamHomeSizeLimit: "64Gi",
+		},
+	}
+	got, err = NormalizeHarnessTask("default", inline, get)
+	if err != nil {
+		t.Fatalf("NormalizeHarnessTask(inline image): %v", err)
+	}
+	if raw, present := got.Parameters[harnessParamHomeSizeLimit]; present {
+		t.Errorf("caller homeSizeLimit survived an inline task: %s", raw)
+	}
+	if _, present := inline.Parameters[harnessParamHomeSizeLimit]; !present {
+		t.Error("NormalizeHarnessTask mutated the caller's task parameters")
+	}
+}
+
+func TestNormalizeHarnessTask_RejectsNonPositiveHomeSizeLimit(t *testing.T) {
+	for _, raw := range []string{"0", "-128Mi"} {
+		qty := resource.MustParse(raw)
+		rt := readyRuntime("codex-v1", "persona")
+		rt.Spec.HomeSizeLimit = &qty
+		task := &sympoziumv1alpha1.TaskSpec{
+			Mode:       Harness,
+			Parameters: map[string]string{harnessParamPrompt: "do it", harnessParamRuntime: "codex-v1"},
+		}
+		if _, err := NormalizeHarnessTask("default", task, func(_, _ string) (*sympoziumv1alpha1.AgentRuntime, error) {
+			return rt, nil
+		}); err == nil {
+			t.Fatalf("NormalizeHarnessTask accepted non-positive homeSizeLimit=%s", raw)
+		}
+	}
+}
+
+func TestHarnessHomeSizeLimit_IgnoresNonHarnessAndMalformedValues(t *testing.T) {
+	nonHarness := &sympoziumv1alpha1.TaskSpec{
+		Parameters: map[string]string{harnessParamHomeSizeLimit: "2Gi"},
+	}
+	if _, ok := HarnessHomeSizeLimit(nonHarness); ok {
+		t.Error("HarnessHomeSizeLimit accepted a non-harness task")
+	}
+	for _, bad := range []string{"", "not-a-size", "0", "-512Mi"} {
+		task := &sympoziumv1alpha1.TaskSpec{
+			Mode: Harness,
+			Parameters: map[string]string{
+				harnessParamPrompt:        "do it",
+				harnessParamImage:         harnessTestImage,
+				harnessParamHomeSizeLimit: bad,
+			},
+		}
+		if _, ok := HarnessHomeSizeLimit(task); ok {
+			t.Errorf("HarnessHomeSizeLimit(%q) = true, want false", bad)
+		}
+		override, err := NewHarnessHandler().OverrideAgentContainer(task)
+		if err != nil {
+			t.Fatalf("OverrideAgentContainer(%q): %v", bad, err)
+		}
+		if got := override.Volumes[0].EmptyDir.SizeLimit.String(); got != "256Mi" {
+			t.Errorf("OverrideAgentContainer(%q) SizeLimit = %s, want fallback 256Mi", bad, got)
+		}
+	}
+}

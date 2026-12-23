@@ -997,6 +997,11 @@ func (in *AgentRuntimeSpec) DeepCopyInto(out *AgentRuntimeSpec) {
 		*out = new(v1.ResourceRequirements)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.HomeSizeLimit != nil {
+		in, out := &in.HomeSizeLimit, &out.HomeSizeLimit
+		x := (*in).DeepCopy()
+		*out = &x
+	}
 	if in.Conformance != nil {
 		in, out := &in.Conformance, &out.Conformance
 		*out = new(AgentRuntimeConformance)

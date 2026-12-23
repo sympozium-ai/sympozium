@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -89,6 +90,16 @@ type AgentRuntimeSpec struct {
 	// platform defaults apply.
 	// +optional
 	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// HomeSizeLimit bounds the writable HOME volume mounted into harness pods
+	// (for example "512Mi" or "1Gi"). On one-shot AgentRuns this overrides the
+	// emptyDir sizeLimit (default 256Mi) and, when in-place gate resume uses a
+	// run-owned HOME PVC, sizes that PVC (default 1Gi). On persistent
+	// HarnessSessions this sets the initial state PVC storage request backing
+	// HOME (default 1Gi); existing claims are never shrunk. Must be greater
+	// than zero when set.
+	// +optional
+	HomeSizeLimit *resource.Quantity `json:"homeSizeLimit,omitempty"`
 
 	// SupportOwner identifies the team or person responsible for this runtime,
 	// surfaced on run detail so operators know who to page.
