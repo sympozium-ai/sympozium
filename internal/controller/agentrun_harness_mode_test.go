@@ -805,3 +805,43 @@ func TestAgentContainerResources_IgnoresResourcesOutsideHarness(t *testing.T) {
 		t.Errorf("non-harness memory limit = %s, want the 1Gi default", mem)
 	}
 }
+
+func TestBuildVolumes_HarnessAppliesRuntimeHomeSizeLimit(t *testing.T) {
+	r := &AgentRunReconciler{ImageTag: "v0.1.2"}
+
+	customRun := harnessModeRun(map[string]string{
+		"prompt":        "summarise the incident",
+		"image":         harnessTestImage,
+		"homeSizeLimit": "1Gi",
+	})
+	var customHome *corev1.Volume
+	for _, v := range r.buildVolumes(customRun, false, nil, nil) {
+		if v.Name == "harness-home" {
+			vCopy := v
+			customHome = &vCopy
+			break
+		}
+	}
+	if customHome == nil || customHome.EmptyDir == nil || customHome.EmptyDir.SizeLimit == nil {
+		t.Fatalf("harness-home emptyDir missing SizeLimit: %+v", customHome)
+	}
+	if got := customHome.EmptyDir.SizeLimit.String(); got != "1Gi" {
+		t.Errorf("harness-home SizeLimit = %s, want 1Gi from runtime", got)
+	}
+
+	defaultRun := harnessModeRun(nil)
+	var defaultHome *corev1.Volume
+	for _, v := range r.buildVolumes(defaultRun, false, nil, nil) {
+		if v.Name == "harness-home" {
+			vCopy := v
+			defaultHome = &vCopy
+			break
+		}
+	}
+	if defaultHome == nil || defaultHome.EmptyDir == nil || defaultHome.EmptyDir.SizeLimit == nil {
+		t.Fatalf("default harness-home emptyDir missing SizeLimit: %+v", defaultHome)
+	}
+	if got := defaultHome.EmptyDir.SizeLimit.String(); got != "256Mi" {
+		t.Errorf("default harness-home SizeLimit = %s, want 256Mi", got)
+	}
+}

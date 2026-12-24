@@ -30,7 +30,7 @@ Everything arrives as environment variables and mounted files on an ordinary con
 | provider credential | Injected per-key by `SecretKeyRef` from the `allowedAuthSecretKeys` allowlist (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, …). Already on the container; never widen the allowlist to make an adapter work. |
 | `TOOL_POLICY_ALLOW`, `TOOL_POLICY_DENY` | Comma-separated. Honour them only if you declare `toolFilter`. |
 | `MCP_CONFIG_PATH` | Path to the trusted loopback SkillPack MCP registry, as JSON. Remote operator-configured MCP servers and their credentials are never exposed to an external adapter. A `sympozium-skills` entry is present when the run has mediated SkillPack tools. |
-| `HOME` | `/home/agent`, an `emptyDir`. The only writable path besides `/workspace`, `/ipc/output` and `/tmp`. |
+| `HOME` | `/home/agent`, an `emptyDir` (default `256Mi`, configurable via `AgentRuntime.spec.homeSizeLimit`). The only writable path besides `/workspace`, `/ipc/output` and `/tmp`. |
 | `SYMPOZIUM_RESULT_PATH` | Where to write the result. Defaults to `/ipc/output/result.json`; read it from env rather than hardcoding. |
 | `SYMPOZIUM_HARNESS_CONTRACT_VERSION` | Adapter contract version (`v1alpha1` today). Check it at startup and fail closed on unknown versions. |
 | `/ipc/control/skip` | Present when a preRun lifecycle hook [skipped the run](../concepts/lifecycle-hooks.md#skipping-a-run). Its contents are the skip reason. See [Skipped runs](#skipped-runs). |
@@ -151,8 +151,8 @@ exits, the controller deletes the pod.
 Also note:
 
 - preRun hooks run only in the first attempt's pod.
-- `$HOME` is a 1Gi PVC that belongs to the run and is deleted with it. Keep session state
-  there, not in `/tmp`.
+- `$HOME` is a run-owned PVC (default `1Gi`, configurable via `AgentRuntime.spec.homeSizeLimit`)
+  that belongs to the run and is deleted with it. Keep session state there, not in `/tmp`.
 - Every attempt must run the same image. If the runtime resolves to a different digest
   between attempts, the run fails.
 - The verdict also carries a `mac` field. Ignore it: it is for `agent-runner`. The model

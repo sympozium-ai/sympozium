@@ -13,6 +13,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
@@ -419,6 +420,107 @@ func TestReconcilePending_KeepsTheJobItAlreadyCreated(t *testing.T) {
 	if got.Status.Phase != sympoziumv1alpha1.AgentRunPhaseRunning || got.Status.JobName != own.Name || got.Status.Error != "" {
 		t.Errorf("phase = %q job = %q error = %q, want Running on its own Job %s", got.Status.Phase, got.Status.JobName, got.Status.Error, own.Name)
 	}
+}
+
+func TestReconcilePending_HarnessHomeSizeLimit(t *testing.T) {
+	t.Run("one-shot emptyDir uses runtime homeSizeLimit", func(t *testing.T) {
+		agent := parityAgent()
+		agent.Spec.PolicyRef = "harness-ok"
+		agent.Spec.RuntimeRef = "my-harness"
+		policy := policyWithRegistries("harness-ok")
+		qty := resource.MustParse("768Mi")
+		runtime := runtimeSpec(runtimeTestImage, "persona")
+		runtime.Name = "my-harness"
+		runtime.Namespace = "default"
+		runtime.Spec.ContractVersion = taskmodes.HarnessContractVersion
+		runtime.Spec.HomeSizeLimit = &qty
+		runtime.Status.Conditions = []metav1.Condition{{
+			Type: sympoziumv1alpha1.AgentRuntimeReadyCondition, Status: metav1.ConditionTrue, Reason: "Ready",
+		}}
+
+		run := parityRun()
+		r := newAgentRunTestReconciler(t, run, agent, policy, runtime)
+		if _, err := r.reconcilePending(context.Background(), logr.Discard(), run); err != nil {
+			t.Fatalf("reconcilePending returned error: %v", err)
+		}
+		var job batchv1.Job
+		if err := r.Get(context.Background(), client.ObjectKey{Namespace: run.Namespace, Name: run.Name}, &job); err != nil {
+			t.Fatalf("expected Job to be created: %v", err)
+		}
+		home := findVolume(t, job.Spec.Template.Spec.Volumes, "harness-home")
+		if home.EmptyDir == nil || home.EmptyDir.SizeLimit == nil {
+			t.Fatalf("harness-home = %+v, want emptyDir with SizeLimit", home.VolumeSource)
+		}
+		if got := home.EmptyDir.SizeLimit.String(); got != "768Mi" {
+			t.Errorf("harness-home emptyDir SizeLimit = %s, want 768Mi", got)
+		}
+	})
+
+	t.Run("in-place resume PVC uses runtime homeSizeLimit", func(t *testing.T) {
+		agent := parityAgent()
+		agent.Spec.PolicyRef = "harness-ok"
+		agent.Spec.RuntimeRef = "my-harness"
+		policy := policyWithRegistries("harness-ok")
+		qty := resource.MustParse("2Gi")
+		runtime := runtimeSpec(runtimeTestImage, "resume")
+		runtime.Name = "my-harness"
+		runtime.Namespace = "default"
+		runtime.Spec.ContractVersion = taskmodes.HarnessContractVersion
+		runtime.Spec.HomeSizeLimit = &qty
+		runtime.Status.Conditions = []metav1.Condition{{
+			Type: sympoziumv1alpha1.AgentRuntimeReadyCondition, Status: metav1.ConditionTrue, Reason: "Ready",
+		}}
+
+		inPlace := true
+		run := parityRun()
+		run.Spec.Lifecycle = &sympoziumv1alpha1.LifecycleHooks{
+			GateDefault: "block",
+			Retry:       &sympoziumv1alpha1.RetrySpec{MaxAttempts: 2, On: []string{"gate"}, InPlace: &inPlace},
+			PostRun:     []sympoziumv1alpha1.LifecycleHookContainer{{Name: "check", Image: "check:latest", Gate: true}},
+		}
+		r := newAgentRunTestReconciler(t, run, agent, policy, runtime)
+		if _, err := r.reconcilePending(context.Background(), logr.Discard(), run); err != nil {
+			t.Fatalf("reconcilePending returned error: %v", err)
+		}
+		var pvc corev1.PersistentVolumeClaim
+		if err := r.Get(context.Background(), client.ObjectKey{Namespace: run.Namespace, Name: harnessHomePVCName(run)}, &pvc); err != nil {
+			t.Fatalf("expected harness-home PVC to be created: %v", err)
+		}
+		if got := pvc.Spec.Resources.Requests.Storage().String(); got != "2Gi" {
+			t.Errorf("harness-home PVC storage = %s, want 2Gi", got)
+		}
+	})
+
+	t.Run("inline run cannot override homeSizeLimit via task parameters", func(t *testing.T) {
+		agent := parityAgent()
+		agent.Spec.PolicyRef = "harness-ok"
+		policy := policyWithRegistries("harness-ok")
+
+		run := parityRun()
+		run.Spec.Task = &sympoziumv1alpha1.TaskSpec{
+			Mode: taskmodes.Harness,
+			Parameters: map[string]string{
+				"image":         runtimeTestImage,
+				"prompt":        "run the task",
+				"homeSizeLimit": "64Gi",
+			},
+		}
+		r := newAgentRunTestReconciler(t, run, agent, policy)
+		if _, err := r.reconcilePending(context.Background(), logr.Discard(), run); err != nil {
+			t.Fatalf("reconcilePending returned error: %v", err)
+		}
+		var job batchv1.Job
+		if err := r.Get(context.Background(), client.ObjectKey{Namespace: run.Namespace, Name: run.Name}, &job); err != nil {
+			t.Fatalf("expected Job to be created: %v", err)
+		}
+		home := findVolume(t, job.Spec.Template.Spec.Volumes, "harness-home")
+		if home.EmptyDir == nil || home.EmptyDir.SizeLimit == nil {
+			t.Fatalf("harness-home = %+v, want emptyDir with default SizeLimit", home.VolumeSource)
+		}
+		if got := home.EmptyDir.SizeLimit.String(); got != "256Mi" {
+			t.Errorf("inline harness-home emptyDir SizeLimit = %s, want default 256Mi", got)
+		}
+	})
 }
 
 func hasInitContainer(job *batchv1.Job, name string) bool {

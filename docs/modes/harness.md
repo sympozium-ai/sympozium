@@ -147,7 +147,7 @@ Nothing new was built for this. The mode reuses what the platform already had:
 | MCP servers | the registry ConfigMap the controller already generates, mounted at `MCP_CONFIG_PATH`, plus one `MCP_AUTH_<SERVER>` per authenticated server. A replaced agent container gets the **JSON** rendering (`mcp-servers.json`) because its adapter is a shell script with `jq`; the mcp-bridge sidecar keeps reading the YAML one |
 | Skills | `/skills/`, as today. SkillPack **tools** arrive through the skill tool server — see [SkillPack tools](#skillpack-tools). The raw tool manifest is deliberately *not* mounted: it lists tools the policy denies, and a harness has no way to dispatch them anyway |
 | Sandbox / pod security | unchanged — non-root, `readOnlyRootFilesystem`, `drop: [ALL]`, RuntimeDefault seccomp |
-| Writable `$HOME` | `/home/agent` (volume `harness-home`), with `HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` pointed at it — **not** a relaxed security context. An `emptyDir` for a one-shot run; a run-owned 1Gi PVC when `lifecycle.retry.inPlace` is set and the runtime declares `resume`, so a gate retry starts a new pod on the same home (see [harness adapters](harness-adapters.md)) |
+| Writable `$HOME` | `/home/agent` (volume `harness-home`), with `HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` pointed at it — **not** a relaxed security context. An `emptyDir` (default `256Mi`) for a one-shot run, or a run-owned PVC (default `1Gi`) when `lifecycle.retry.inPlace` is set and the runtime declares `resume`, so a gate retry starts a new pod on the same home (see [harness adapters](harness-adapters.md)). Both honour `AgentRuntime.spec.homeSizeLimit` when set. |
 | Adapter contract | `SYMPOZIUM_HARNESS_CONTRACT_VERSION=v1alpha1`; reject versions the adapter does not understand |
 | Working directory | `/workspace`, regardless of the image's own `WORKDIR` |
 | Result | `/ipc/output/result.json` plus the `__SYMPOZIUM_RESULT__` stdout marker |
@@ -483,9 +483,12 @@ will not show a token count until its adapter can source a real one.
 
 ### Resources
 
-The agent container keeps its default requests (250m / 512Mi) and limits (1 CPU / 1Gi).
-Node-based harnesses sit close to that memory limit; raise it on the Agent if one is
-OOM-killed.
+The agent container keeps its default requests (250m / 512Mi) and limits (1 CPU / 1Gi) unless
+the `AgentRuntime` sets `spec.resources`. The writable `$HOME` volume defaults to `256Mi` for
+one-shot `emptyDir` runs (`1Gi` when backed by a PVC for in-place gate resume or persistent
+`HarnessSession`s) and can be configured through `AgentRuntime.spec.homeSizeLimit`.
+Node-based harnesses sit close to the default memory limit; raise `spec.resources` on the
+`AgentRuntime` if one is OOM-killed.
 
 ### Unsupported controls
 

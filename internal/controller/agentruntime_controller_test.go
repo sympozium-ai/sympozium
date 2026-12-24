@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -150,5 +151,27 @@ func TestAgentRuntime_Validate_RequiresSessionDescriptorForV1Alpha2(t *testing.T
 	runtime.Spec.Session = &sympoziumv1alpha1.AgentRuntimeSession{Protocol: "openai-chat", Port: 8080}
 	if _, reason := (&AgentRuntimeReconciler{}).validate(runtime); reason != "" {
 		t.Fatalf("v1alpha2 session descriptor rejected: %s", reason)
+	}
+}
+
+func TestAgentRuntime_Validate_HomeSizeLimit(t *testing.T) {
+	r := &AgentRuntimeReconciler{}
+
+	for _, raw := range []string{"64Mi", "512Mi", "2Gi"} {
+		qty := resource.MustParse(raw)
+		rt := runtimeSpec(runtimeTestImage, "persona")
+		rt.Spec.HomeSizeLimit = &qty
+		if _, reason := r.validate(rt); reason != "" {
+			t.Fatalf("validate(homeSizeLimit=%s) rejected: %s", raw, reason)
+		}
+	}
+
+	for _, raw := range []string{"0", "0Mi", "-256Mi"} {
+		qty := resource.MustParse(raw)
+		rt := runtimeSpec(runtimeTestImage, "persona")
+		rt.Spec.HomeSizeLimit = &qty
+		if _, reason := r.validate(rt); reason == "" {
+			t.Fatalf("validate(homeSizeLimit=%s) accepted non-positive size; want rejection", raw)
+		}
 	}
 }

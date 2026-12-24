@@ -7321,7 +7321,7 @@ func ownsRunWorkspacePVC(agentRun *sympoziumv1alpha1.AgentRun) bool {
 // ownsRunWorkspacePVC. It lets the workspace persist between the main agent
 // Job and the postRun Job.
 func (r *AgentRunReconciler) ensureWorkspacePVC(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun) error {
-	return r.ensureRunPVC(ctx, agentRun, runWorkspacePVCName(agentRun), "workspace")
+	return r.ensureRunPVC(ctx, agentRun, runWorkspacePVCName(agentRun), "workspace", resource.MustParse("1Gi"))
 }
 
 // harnessHomeNeedsPVC reports whether the run's harness keeps its HOME on a
@@ -7341,15 +7341,20 @@ func harnessHomePVCName(agentRun *sympoziumv1alpha1.AgentRun) string {
 	return fmt.Sprintf("%s-harness-home", agentRun.Name)
 }
 
-// ensureHarnessHomePVC creates the PVC harnessHomeNeedsPVC asks for.
+// ensureHarnessHomePVC creates the PVC harnessHomeNeedsPVC asks for. When the
+// run's AgentRuntime declares spec.homeSizeLimit, that size is used; otherwise
+// the resume PVC keeps its 1Gi default.
 func (r *AgentRunReconciler) ensureHarnessHomePVC(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun) error {
-	return r.ensureRunPVC(ctx, agentRun, harnessHomePVCName(agentRun), "harness-home")
+	storageSize, ok := taskmodes.HarnessHomeSizeLimit(agentRun.Spec.Task)
+	if !ok {
+		storageSize = resource.MustParse("1Gi")
+	}
+	return r.ensureRunPVC(ctx, agentRun, harnessHomePVCName(agentRun), "harness-home", storageSize)
 }
 
 // ensureRunPVC creates a PVC the run owns, so it is deleted with the run if
 // reconcileCompleted does not get to it first.
-func (r *AgentRunReconciler) ensureRunPVC(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun, pvcName, component string) error {
-	storageSize := resource.MustParse("1Gi")
+func (r *AgentRunReconciler) ensureRunPVC(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun, pvcName, component string, storageSize resource.Quantity) error {
 	accessMode := corev1.ReadWriteOnce
 
 	pvc := &corev1.PersistentVolumeClaim{
