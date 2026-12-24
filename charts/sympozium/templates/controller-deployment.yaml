@@ -224,6 +224,10 @@ spec:
             - name: SYMPOZIUM_PRICING_NAMESPACE
               value: {{ include "sympozium.namespace" . | quote }}
             {{- end }}
+            {{- if (.Values.modelGateway | default dict).privateOrigins }}
+            - name: SYMPOZIUM_PRIVATE_ORIGINS
+              value: {{ .Values.modelGateway.privateOrigins | toJson | quote }}
+            {{- end }}
           ports:
             - containerPort: 8081
               name: health
