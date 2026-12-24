@@ -655,7 +655,14 @@ func (r *AgentRunReconciler) authorizeRunKeys(ctx context.Context, agentRun *sym
 // the same status update as the Failed phase (see failRun), so a crash can
 // never leave the marker without the terminal transition or the reverse.
 func (r *AgentRunReconciler) refuseRun(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun, refusal *Refusal) error {
-	return r.failRun(ctx, agentRun, refusal.Message, metav1.Condition{Type: conditionModelKeyAuthorized, Status: metav1.ConditionFalse, Reason: string(refusal.Code), Message: refusal.Message})
+	marks := []metav1.Condition{{
+		Type:    conditionModelKeyAuthorized,
+		Status:  metav1.ConditionFalse,
+		Reason:  string(refusal.Code),
+		Message: refusal.Message,
+	}}
+	marks = append(marks, harnessFailureConditionIfHarness(agentRun, sympoziumv1alpha1.HarnessReasonPolicyDenied, refusal.Message)...)
+	return r.failRun(ctx, agentRun, refusal.Message, marks...)
 }
 
 // resolveProviderHeaders merges the providerHeadersSecretRef contents into
@@ -781,7 +788,7 @@ func (r *AgentRunReconciler) prepareTaskPrerequisites(
 		}
 	}
 	if err := validateHarnessIsolation(agentRun, sidecars); err != nil {
-		return nil, &ctrl.Result{}, r.failRun(ctx, agentRun, err.Error())
+		return nil, &ctrl.Result{}, r.failRun(ctx, agentRun, err.Error(), harnessFailureConditionIfHarness(agentRun, sympoziumv1alpha1.HarnessReasonPolicyDenied, err.Error())...)
 	}
 
 	// Write the native sidecar-tools manifest as a read-only ConfigMap when any
@@ -986,7 +993,8 @@ func (r *AgentRunReconciler) reconcilePending(ctx context.Context, log logr.Logg
 	var runtimeInstance sympoziumv1alpha1.Agent
 	if err := r.Get(ctx, client.ObjectKey{Namespace: agentRun.Namespace, Name: agentRun.Spec.AgentRef}, &runtimeInstance); err != nil {
 		if errors.IsNotFound(err) {
-			return ctrl.Result{}, r.failRun(ctx, agentRun, fmt.Sprintf("Agent %q not found while resolving runtime", agentRun.Spec.AgentRef))
+			msg := fmt.Sprintf("Agent %q not found while resolving runtime", agentRun.Spec.AgentRef)
+			return ctrl.Result{}, r.failRun(ctx, agentRun, msg, harnessFailureConditionIfHarness(agentRun, sympoziumv1alpha1.HarnessReasonPreflightFailed, msg)...)
 		}
 		return ctrl.Result{}, fmt.Errorf("reading Agent %q while resolving runtime: %w", agentRun.Spec.AgentRef, err)
 	}
@@ -1006,7 +1014,8 @@ func (r *AgentRunReconciler) reconcilePending(ctx context.Context, log logr.Logg
 		}
 		return &rt, nil
 	}); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, agentRun, fmt.Sprintf("runtime resolution failed: %v", err))
+		msg := fmt.Sprintf("runtime resolution failed: %v", err)
+		return ctrl.Result{}, r.failRun(ctx, agentRun, msg, harnessFailureConditionIfHarness(agentRun, sympoziumv1alpha1.HarnessReasonPreflightFailed, msg)...)
 	} else {
 		agentRun.Spec.Task = normalized
 	}
@@ -1015,17 +1024,20 @@ func (r *AgentRunReconciler) reconcilePending(ctx context.Context, log logr.Logg
 	inheritAgentModelTuning(agentRun, &runtimeInstance)
 	// Validate against policy
 	if err := r.validatePolicy(ctx, agentRun); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, agentRun, fmt.Sprintf("policy validation failed: %v", err))
+		msg := fmt.Sprintf("policy validation failed: %v", err)
+		return ctrl.Result{}, r.failRun(ctx, agentRun, msg, harnessFailureConditionIfHarness(agentRun, sympoziumv1alpha1.HarnessReasonPolicyDenied, msg)...)
 	}
 
 	// Validate gate hook constraints.
 	if err := validateGateHooks(agentRun); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, agentRun, fmt.Sprintf("gate hook validation failed: %v", err))
+		msg := fmt.Sprintf("gate hook validation failed: %v", err)
+		return ctrl.Result{}, r.failRun(ctx, agentRun, msg, harnessFailureConditionIfHarness(agentRun, sympoziumv1alpha1.HarnessReasonPreflightFailed, msg)...)
 	}
 
 	// Check membrane token budget before creating the job.
 	if err := r.checkTokenBudget(ctx, log, agentRun); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, agentRun, fmt.Sprintf("token budget exceeded: %v", err))
+		msg := fmt.Sprintf("token budget exceeded: %v", err)
+		return ctrl.Result{}, r.failRun(ctx, agentRun, msg, harnessFailureConditionIfHarness(agentRun, sympoziumv1alpha1.HarnessReasonPolicyDenied, msg)...)
 	}
 
 	if taskmodes.HarnessImage(agentRun.Spec.Task) != "" && !agentAllowsModelCredential(&runtimeInstance, agentRun.Spec.Model.Provider, agentRun.Spec.Model.AuthSecretRef) {
@@ -1034,7 +1046,7 @@ func (r *AgentRunReconciler) reconcilePending(ctx context.Context, log logr.Logg
 	// The pod is built with the controller's authority: a run may not name
 	// Secrets (or mounts over the runner) its Agent has not declared.
 	if err := runauthority.CheckRun(&runtimeInstance, agentRun); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, agentRun, err.Error())
+		return ctrl.Result{}, r.failRun(ctx, agentRun, err.Error(), harnessFailureConditionIfHarness(agentRun, sympoziumv1alpha1.HarnessReasonPolicyDenied, err.Error())...)
 	}
 	if refusal, err := r.authorizeRunKeys(ctx, agentRun, &runtimeInstance); err != nil || refusal != nil {
 		if refusal != nil {
@@ -1262,9 +1274,10 @@ func (r *AgentRunReconciler) startJob(ctx context.Context, log logr.Logger, agen
 	// resume a session it did not write.
 	if recorded := agentRun.Status.HarnessImageDigest; recorded != "" {
 		if d := taskmodes.HarnessImageDigest(agentRun.Spec.Task); d != recorded {
-			return ctrl.Result{}, r.failRun(ctx, agentRun, fmt.Sprintf(
+			msg := fmt.Sprintf(
 				"harness image changed between attempts: attempt %d would run %s, earlier attempts ran %s",
-				currentAttempt(agentRun), d, recorded))
+				currentAttempt(agentRun), d, recorded)
+			return ctrl.Result{}, r.failRun(ctx, agentRun, msg, harnessFailureCondition(sympoziumv1alpha1.HarnessReasonPreflightFailed, msg))
 		}
 	}
 
@@ -1286,11 +1299,24 @@ func (r *AgentRunReconciler) startJob(ctx context.Context, log logr.Logger, agen
 		// Surface the error on AgentRun.status so operators can see why the
 		// run never started, and mark it Failed.
 		log.Error(err, "task-mode dispatch rejected the AgentRun", "agentrun", agentRun.Name)
+		isHarness := isHarnessDiagnosticRun(agentRun) || isHarnessDiagnosticRun(podRun)
+		var harnessCond *metav1.Condition
+		if isHarness {
+			c := classifyHarnessErrorCondition(err.Error())
+			harnessCond = &c
+		}
 		_ = r.updateStatusWithRetry(ctx, agentRun, func(ar *sympoziumv1alpha1.AgentRun) {
 			ar.Status.Phase = sympoziumv1alpha1.AgentRunPhaseFailed
 			ar.Status.Error = err.Error()
 			now := metav1.Now()
 			ar.Status.CompletedAt = &now
+			if harnessCond != nil {
+				c := *harnessCond
+				c.LastTransitionTime = now
+				c.ObservedGeneration = ar.Generation
+				meta.RemoveStatusCondition(&ar.Status.Conditions, c.Type)
+				meta.SetStatusCondition(&ar.Status.Conditions, c)
+			}
 		})
 		return ctrl.Result{}, nil
 	}
@@ -1427,45 +1453,72 @@ func (r *AgentRunReconciler) observeJob(ctx context.Context, log logr.Logger, ag
 	// Check Job completion
 	if job.Status.Succeeded > 0 {
 		// Extract the LLM response from pod logs before the pod is gone.
-		result, _, usage, skipped := r.extractResultFromPod(ctx, log, agentRun)
+		parsed, logsRead := r.extractDetailedResultFromPod(ctx, log, agentRun)
 		// A preRun hook skipped the run before any LLM call: postRun hooks and
 		// memory persistence are bypassed — there was no work or output.
-		if skipped {
-			return r.skipRun(ctx, agentRun, result)
+		if parsed.skipped {
+			return r.skipRun(ctx, agentRun, parsed.result)
+		}
+		if isHarnessDiagnosticRun(agentRun) && logsRead {
+			if parsed.parseStatus != resultParseOK {
+				errMsg := fmt.Sprintf("harness adapter exited 0 with %s", parsed.parseDetail)
+				mark := harnessFailureCondition(sympoziumv1alpha1.HarnessReasonInvalidResult, parsed.parseDetail)
+				r.extractAndPersistMemory(ctx, log, agentRun)
+				r.persistFailureMemory(ctx, log, agentRun, errMsg)
+				if hasPostRunHooks {
+					return r.startPostRun(ctx, log, agentRun, 1, errMsg, nil, mark)
+				}
+				return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg, mark)
+			}
+			if parsed.errMsg != "" {
+				mark := classifyHarnessErrorCondition(parsed.errMsg)
+				r.extractAndPersistMemory(ctx, log, agentRun)
+				r.persistFailureMemory(ctx, log, agentRun, parsed.errMsg)
+				if hasPostRunHooks {
+					return r.startPostRun(ctx, log, agentRun, 1, parsed.errMsg, nil, mark)
+				}
+				return ctrl.Result{}, r.failRun(ctx, agentRun, parsed.errMsg, mark)
+			}
 		}
 		// Extract and persist memory updates if applicable.
 		r.extractAndPersistMemory(ctx, log, agentRun)
 		if hasPostRunHooks {
-			return r.startPostRun(ctx, log, agentRun, 0, result, usage)
+			return r.startPostRun(ctx, log, agentRun, 0, parsed.result, parsed.usage)
 		}
-		return r.succeedRun(ctx, agentRun, result, usage)
+		return r.succeedRun(ctx, agentRun, parsed.result, parsed.usage)
 	}
 	if job.Status.Failed > 0 {
 		// The Job may report failure because a non-agent container (e.g. ipc-bridge)
 		// exited non-zero. Check if the agent itself succeeded via structured result
 		// markers in pod logs — if so, treat it as success.
-		result, podErr, usage, skipped := r.extractResultFromPod(ctx, log, agentRun)
-		if skipped {
-			return r.skipRun(ctx, agentRun, result)
+		parsed, logsRead := r.extractDetailedResultFromPod(ctx, log, agentRun)
+		if parsed.skipped {
+			return r.skipRun(ctx, agentRun, parsed.result)
 		}
-		if result != "" && podErr == "" {
+		if parsed.result != "" && parsed.errMsg == "" && (!isHarnessDiagnosticRun(agentRun) || !logsRead || parsed.parseStatus == resultParseOK) {
 			log.Info("Job failed but agent produced a success result; treating as success")
 			r.extractAndPersistMemory(ctx, log, agentRun)
 			if hasPostRunHooks {
-				return r.startPostRun(ctx, log, agentRun, 0, result, usage)
+				return r.startPostRun(ctx, log, agentRun, 0, parsed.result, parsed.usage)
 			}
-			return r.succeedRun(ctx, agentRun, result, usage)
+			return r.succeedRun(ctx, agentRun, parsed.result, parsed.usage)
 		}
 		errMsg := "Job failed"
-		if podErr != "" {
-			errMsg = podErr
+		if parsed.errMsg != "" {
+			errMsg = parsed.errMsg
+		} else if isHarnessDiagnosticRun(agentRun) && logsRead && parsed.hasBrokenMarker() {
+			errMsg = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
+		}
+		var marks []metav1.Condition
+		if isHarnessDiagnosticRun(agentRun) {
+			marks = append(marks, r.diagnoseHarnessFailure(ctx, agentRun, job, parsed, logsRead, errMsg))
 		}
 		r.extractAndPersistMemory(ctx, log, agentRun)
 		r.persistFailureMemory(ctx, log, agentRun, errMsg)
 		if hasPostRunHooks {
-			return r.startPostRun(ctx, log, agentRun, 1, errMsg, nil)
+			return r.startPostRun(ctx, log, agentRun, 1, errMsg, nil, marks...)
 		}
-		return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg)
+		return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg, marks...)
 	}
 
 	// When the pod has skill sidecar containers (3+ containers), those
@@ -1479,17 +1532,38 @@ func (r *AgentRunReconciler) observeJob(ctx context.Context, log logr.Logger, ag
 		if done, exitCode, reason, hasSidecars := r.checkAgentContainer(ctx, log, agentRun); done && hasSidecars {
 			if exitCode == 0 {
 				log.Info("Agent container terminated successfully; cleaning up lingering sidecars")
-				result, _, usage, skipped := r.extractResultFromPod(ctx, log, agentRun)
+				parsed, logsRead := r.extractDetailedResultFromPod(ctx, log, agentRun)
 				// Delete the Job so Kubernetes kills remaining sidecar containers.
 				r.deleteFinishedJob(ctx, log, agentRun, job)
-				if skipped {
-					return r.skipRun(ctx, agentRun, result)
+				if parsed.skipped {
+					return r.skipRun(ctx, agentRun, parsed.result)
+				}
+				if isHarnessDiagnosticRun(agentRun) && logsRead {
+					if parsed.parseStatus != resultParseOK {
+						errMsg := fmt.Sprintf("harness adapter exited 0 with %s", parsed.parseDetail)
+						mark := harnessFailureCondition(sympoziumv1alpha1.HarnessReasonInvalidResult, parsed.parseDetail)
+						r.extractAndPersistMemory(ctx, log, agentRun)
+						r.persistFailureMemory(ctx, log, agentRun, errMsg)
+						if hasPostRunHooks {
+							return r.startPostRun(ctx, log, agentRun, 1, errMsg, nil, mark)
+						}
+						return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg, mark)
+					}
+					if parsed.errMsg != "" {
+						mark := classifyHarnessErrorCondition(parsed.errMsg)
+						r.extractAndPersistMemory(ctx, log, agentRun)
+						r.persistFailureMemory(ctx, log, agentRun, parsed.errMsg)
+						if hasPostRunHooks {
+							return r.startPostRun(ctx, log, agentRun, 1, parsed.errMsg, nil, mark)
+						}
+						return ctrl.Result{}, r.failRun(ctx, agentRun, parsed.errMsg, mark)
+					}
 				}
 				r.extractAndPersistMemory(ctx, log, agentRun)
 				if hasPostRunHooks {
-					return r.startPostRun(ctx, log, agentRun, 0, result, usage)
+					return r.startPostRun(ctx, log, agentRun, 0, parsed.result, parsed.usage)
 				}
-				return r.succeedRun(ctx, agentRun, result, usage)
+				return r.succeedRun(ctx, agentRun, parsed.result, parsed.usage)
 			}
 			errMsg := fmt.Sprintf("agent container exited with code %d", exitCode)
 			if reason != "" {
@@ -1497,16 +1571,23 @@ func (r *AgentRunReconciler) observeJob(ctx context.Context, log logr.Logger, ag
 			}
 			log.Info("Agent container terminated with error; cleaning up", "exitCode", exitCode, "reason", reason)
 			// Try to extract the error from pod logs before cleaning up.
-			if _, logErr, _, _ := r.extractResultFromPod(ctx, log, agentRun); logErr != "" {
-				errMsg = logErr
+			parsed, logsRead := r.extractDetailedResultFromPod(ctx, log, agentRun)
+			if parsed.errMsg != "" {
+				errMsg = parsed.errMsg
+			} else if harnessRun(agentRun) && logsRead && parsed.hasBrokenMarker() {
+				errMsg = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
+			}
+			var marks []metav1.Condition
+			if harnessRun(agentRun) {
+				marks = append(marks, r.diagnoseHarnessFailure(ctx, agentRun, job, parsed, logsRead, errMsg))
 			}
 			r.extractAndPersistMemory(ctx, log, agentRun)
 			r.persistFailureMemory(ctx, log, agentRun, errMsg)
 			r.deleteFinishedJob(ctx, log, agentRun, job)
 			if hasPostRunHooks {
-				return r.startPostRun(ctx, log, agentRun, 1, errMsg, nil)
+				return r.startPostRun(ctx, log, agentRun, 1, errMsg, nil, marks...)
 			}
-			return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg)
+			return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg, marks...)
 		}
 	}
 
@@ -1519,13 +1600,23 @@ func (r *AgentRunReconciler) observeJob(ctx context.Context, log logr.Logger, ag
 		}
 		if elapsed > timeout {
 			log.Info("AgentRun timed out", "elapsed", elapsed, "timeout", timeout)
+			var marks []metav1.Condition
+			if isHarnessDiagnosticRun(agentRun) {
+				if podCond, _ := r.diagnoseHarnessPod(ctx, agentRun, true); podCond != nil {
+					marks = append(marks, *podCond)
+				} else {
+					marks = append(marks, harnessFailureCondition(sympoziumv1alpha1.HarnessReasonTimeout, fmt.Sprintf("one-shot harness run timed out after %s", timeout)))
+				}
+			}
 			r.extractAndPersistMemory(ctx, log, agentRun)
 			r.persistFailureMemory(ctx, log, agentRun, "timeout")
 			// Delete the Job to kill the pod
 			_ = r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationForeground))
-			return ctrl.Result{}, r.failRun(ctx, agentRun, "timeout")
+			return ctrl.Result{}, r.failRun(ctx, agentRun, "timeout", marks...)
 		}
 	}
+
+	r.syncHarnessRunningDiagnostic(ctx, log, agentRun)
 
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 }
@@ -5142,6 +5233,7 @@ func (r *AgentRunReconciler) succeedRun(ctx context.Context, agentRun *sympozium
 		}
 	}
 
+	isHarness := isHarnessDiagnosticRun(agentRun)
 	err := r.updateStatusWithRetry(ctx, agentRun, func(ar *sympoziumv1alpha1.AgentRun) {
 		ar.Status.Phase = sympoziumv1alpha1.AgentRunPhaseSucceeded
 		ar.Status.CompletedAt = &now
@@ -5149,6 +5241,22 @@ func (r *AgentRunReconciler) succeedRun(ctx context.Context, agentRun *sympozium
 		ar.Status.TokenUsage = usage
 		if costEstimate != nil && ar.Status.CostEstimate == nil {
 			ar.Status.CostEstimate = costEstimate
+		}
+		if isHarness || ar.Status.HarnessImageDigest != "" {
+			metricsCond := harnessMetricsCondition(usage)
+			metricsCond.LastTransitionTime = now
+			metricsCond.ObservedGeneration = ar.Generation
+			meta.SetStatusCondition(&ar.Status.Conditions, metricsCond)
+			if existing := meta.FindStatusCondition(ar.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition); existing != nil && existing.Status == metav1.ConditionTrue {
+				meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
+					Type:               sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition,
+					Status:             metav1.ConditionFalse,
+					Reason:             sympoziumv1alpha1.HarnessReasonRecovered,
+					Message:            "One-shot harness run completed successfully.",
+					LastTransitionTime: now,
+					ObservedGeneration: ar.Generation,
+				})
+			}
 		}
 	})
 	if err != nil {
@@ -5246,11 +5354,16 @@ const (
 // is true when a preRun lifecycle hook short-circuited the run before any LLM
 // call, in which case result carries the skip reason.
 func (r *AgentRunReconciler) extractResultFromPod(ctx context.Context, log logr.Logger, agentRun *sympoziumv1alpha1.AgentRun) (string, string, *sympoziumv1alpha1.TokenUsage, bool) {
+	parsed, _ := r.extractDetailedResultFromPod(ctx, log, agentRun)
+	return parsed.result, parsed.errMsg, parsed.usage, parsed.skipped
+}
+
+func (r *AgentRunReconciler) extractDetailedResultFromPod(ctx context.Context, log logr.Logger, agentRun *sympoziumv1alpha1.AgentRun) (parsedAgentResult, bool) {
 	raw, ok := r.readAgentLogs(ctx, log, agentRun)
 	if !ok {
-		return "", "", nil, false
+		return parsedAgentResult{}, false
 	}
-	return parseAgentResultFromLogs(raw, log)
+	return parseAgentResultDetailed(raw, log), true
 }
 
 // readAgentLogs tails the agent container's log. Shared by the final-result
@@ -5286,17 +5399,29 @@ func (r *AgentRunReconciler) readAgentLogs(ctx context.Context, log logr.Logger,
 // preRun hook skipped the run — the skip reason (skipped=true). The returned
 // string carries the response on success and the skip reason when skipped.
 func parseAgentResultFromLogs(logs string, log logr.Logger) (result string, errMsg string, usage *sympoziumv1alpha1.TokenUsage, skipped bool) {
+	parsed := parseAgentResultDetailed(logs, log)
+	return parsed.result, parsed.errMsg, parsed.usage, parsed.skipped
+}
+
+func parseAgentResultDetailed(logs string, log logr.Logger) parsedAgentResult {
 	startIdx := strings.LastIndex(logs, resultMarkerStart)
 	if startIdx < 0 {
-		if fallbackErr := extractLikelyProviderErrorFromLogs(logs); fallbackErr != "" {
-			return "", fallbackErr, nil, false
+		out := parsedAgentResult{
+			parseStatus: resultParseMissingMarker,
+			parseDetail: "no __SYMPOZIUM_RESULT__ marker in agent logs",
 		}
-		return "", "", nil, false
+		if fallbackErr := extractLikelyProviderErrorFromLogs(logs); fallbackErr != "" {
+			out.errMsg = fallbackErr
+		}
+		return out
 	}
 	payload := logs[startIdx+len(resultMarkerStart):]
 	endIdx := strings.Index(payload, resultMarkerEnd)
 	if endIdx < 0 {
-		return "", "", nil, false
+		return parsedAgentResult{
+			parseStatus: resultParseIncompleteMarker,
+			parseDetail: "found __SYMPOZIUM_RESULT__ without closing __SYMPOZIUM_END__ marker",
+		}
 	}
 	jsonStr := strings.TrimSpace(payload[:endIdx])
 
@@ -5314,7 +5439,10 @@ func parseAgentResultFromLogs(logs string, log logr.Logger) (result string, errM
 	}
 	if err := json.Unmarshal([]byte(jsonStr), &parsed); err != nil {
 		log.V(1).Info("could not parse result JSON", "err", err)
-		return "", "", nil, false
+		return parsedAgentResult{
+			parseStatus: resultParseInvalidJSON,
+			parseDetail: fmt.Sprintf("malformed JSON inside __SYMPOZIUM_RESULT__ marker: %v", err),
+		}
 	}
 
 	// A preRun hook short-circuited the run before any LLM call.
@@ -5323,7 +5451,11 @@ func parseAgentResultFromLogs(logs string, log logr.Logger) (result string, errM
 		if reason == "" {
 			reason = "preRun hook requested skip"
 		}
-		return reason, "", nil, true
+		return parsedAgentResult{
+			result:      reason,
+			skipped:     true,
+			parseStatus: resultParseOK,
+		}
 	}
 
 	// The marker is printed by the (adversarial, prompt-injectable) agent pod
@@ -5348,6 +5480,7 @@ func parseAgentResultFromLogs(logs string, log logr.Logger) (result string, errM
 	parsed.Metrics.ToolCalls = min(parsed.Metrics.ToolCalls, maxAgentReportedMetric)
 	parsed.Metrics.DurationMs = min(parsed.Metrics.DurationMs, int64(maxAgentReportedMetric))
 
+	var usage *sympoziumv1alpha1.TokenUsage
 	if parsed.Metrics.InputTokens > 0 || parsed.Metrics.OutputTokens > 0 {
 		usage = &sympoziumv1alpha1.TokenUsage{
 			InputTokens:  parsed.Metrics.InputTokens,
@@ -5369,10 +5502,26 @@ func parseAgentResultFromLogs(logs string, log logr.Logger) (result string, errM
 		if msg == "" {
 			msg = "agent run failed"
 		}
-		return "", msg, nil, false
+		return parsedAgentResult{
+			errMsg:      msg,
+			parseStatus: resultParseOK,
+		}
 	}
 
-	return parsed.Response, "", usage, false
+	if parsed.Status != "success" {
+		return parsedAgentResult{
+			result:      parsed.Response,
+			usage:       usage,
+			parseStatus: resultParseInvalidStatus,
+			parseDetail: fmt.Sprintf("unrecognized result status %q (expected success, error, or skipped)", parsed.Status),
+		}
+	}
+
+	return parsedAgentResult{
+		result:      parsed.Response,
+		usage:       usage,
+		parseStatus: resultParseOK,
+	}
 }
 
 // extractLikelyProviderErrorFromLogs scans plain log lines for provider quota
@@ -5565,6 +5714,8 @@ func recordChannelAccess(ctx context.Context, decision, channel, instance string
 // match (terminalMark), so a mark from any other transition is never read.
 func (r *AgentRunReconciler) failRun(ctx context.Context, agentRun *sympoziumv1alpha1.AgentRun, reason string, marks ...metav1.Condition) error {
 	now := metav1.Now()
+	isHarness := isHarnessDiagnosticRun(agentRun)
+	hasHarnessMark := hasConditionType(marks, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition)
 
 	err := r.updateStatusWithRetry(ctx, agentRun, func(ar *sympoziumv1alpha1.AgentRun) {
 		ar.Status.Phase = sympoziumv1alpha1.AgentRunPhaseFailed
@@ -5577,6 +5728,18 @@ func (r *AgentRunReconciler) failRun(ctx context.Context, agentRun *sympoziumv1a
 			// time when the status is unchanged.
 			meta.RemoveStatusCondition(&ar.Status.Conditions, mark.Type)
 			meta.SetStatusCondition(&ar.Status.Conditions, mark)
+		}
+		if (isHarness || ar.Status.HarnessImageDigest != "") && !hasHarnessMark {
+			var diag metav1.Condition
+			if existing := meta.FindStatusCondition(ar.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition); existing != nil && existing.Status == metav1.ConditionTrue {
+				diag = *existing
+			} else {
+				diag = classifyHarnessErrorCondition(reason)
+			}
+			diag.LastTransitionTime = now
+			diag.ObservedGeneration = ar.Generation
+			meta.RemoveStatusCondition(&ar.Status.Conditions, diag.Type)
+			meta.SetStatusCondition(&ar.Status.Conditions, diag)
 		}
 	})
 	if err != nil {
@@ -6576,6 +6739,7 @@ func (r *AgentRunReconciler) startPostRun(
 	agentRun *sympoziumv1alpha1.AgentRun,
 	exitCode int32, resultOrError string,
 	usage *sympoziumv1alpha1.TokenUsage,
+	marks ...metav1.Condition,
 ) (ctrl.Result, error) {
 	log.Info("Starting postRun lifecycle hooks", "exitCode", exitCode)
 
@@ -6588,6 +6752,15 @@ func (r *AgentRunReconciler) startPostRun(
 			ar.Status.Error = resultOrError
 		}
 		ar.Status.TokenUsage = usage
+		if len(marks) > 0 {
+			now := metav1.Now()
+			for _, mark := range marks {
+				mark.LastTransitionTime = now
+				mark.ObservedGeneration = ar.Generation
+				meta.RemoveStatusCondition(&ar.Status.Conditions, mark.Type)
+				meta.SetStatusCondition(&ar.Status.Conditions, mark)
+			}
+		}
 	})
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("updating status before postRun: %w", err)

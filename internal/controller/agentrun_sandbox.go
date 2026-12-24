@@ -112,8 +112,12 @@ func (r *AgentRunReconciler) reconcilePendingAgentSandbox(
 		return ctrl.Result{}, err
 	}
 	if err != nil {
-		return ctrl.Result{}, r.failRun(ctx, agentRun,
-			fmt.Sprintf("task-mode dispatch rejected the AgentRun (sandbox path): %v", err))
+		msg := fmt.Sprintf("task-mode dispatch rejected the AgentRun (sandbox path): %v", err)
+		var marks []metav1.Condition
+		if isHarnessDiagnosticRun(agentRun) || isHarnessDiagnosticRun(podRun) {
+			marks = append(marks, classifyHarnessErrorCondition(err.Error()))
+		}
+		return ctrl.Result{}, r.failRun(ctx, agentRun, msg, marks...)
 	}
 
 	// Build the Sandbox CR or SandboxClaim.
@@ -240,50 +244,80 @@ func (r *AgentRunReconciler) reconcileRunningAgentSandbox(
 			elapsed := time.Since(anchor.Time)
 			if elapsed > agentRun.Spec.Timeout.Duration {
 				log.Info("Agent Sandbox run timed out", "elapsed", elapsed)
+				var marks []metav1.Condition
+				if isHarnessDiagnosticRun(agentRun) {
+					if podCond, _ := r.diagnoseHarnessPod(ctx, agentRun, true); podCond != nil {
+						marks = append(marks, *podCond)
+					} else {
+						marks = append(marks, harnessFailureCondition(sympoziumv1alpha1.HarnessReasonTimeout, fmt.Sprintf("agent sandbox harness run timed out after %s", agentRun.Spec.Timeout.Duration)))
+					}
+				}
 				_ = r.DynamicClient.Resource(sandboxGVR).Namespace(agentRun.Namespace).Delete(
 					ctx, sandboxName, metav1.DeleteOptions{},
 				)
-				return ctrl.Result{}, r.failRun(ctx, agentRun, "agent sandbox timed out")
+				return ctrl.Result{}, r.failRun(ctx, agentRun, "agent sandbox timed out", marks...)
 			}
 		}
+		r.syncHarnessRunningDiagnostic(ctx, log, agentRun)
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 
 	case "Completed", "Succeeded":
 		log.Info("Agent Sandbox completed successfully")
-		result, resultErr, usage, skipped := r.extractResultFromPod(ctx, log, agentRun)
-		if skipped {
-			return r.skipRun(ctx, agentRun, result)
+		parsed, logsRead := r.extractDetailedResultFromPod(ctx, log, agentRun)
+		if parsed.skipped {
+			return r.skipRun(ctx, agentRun, parsed.result)
 		}
-		if resultErr != "" {
+		if isHarnessDiagnosticRun(agentRun) && logsRead && parsed.parseStatus != resultParseOK {
+			errMsg := fmt.Sprintf("harness adapter exited 0 with %s", parsed.parseDetail)
+			mark := harnessFailureCondition(sympoziumv1alpha1.HarnessReasonInvalidResult, parsed.parseDetail)
 			hasPostRunHooks := agentRun.Spec.Lifecycle != nil && len(agentRun.Spec.Lifecycle.PostRun) > 0
 			if hasPostRunHooks {
-				return r.startPostRun(ctx, log, agentRun, 1, resultErr, nil)
+				return r.startPostRun(ctx, log, agentRun, 1, errMsg, nil, mark)
 			}
-			return ctrl.Result{}, r.failRun(ctx, agentRun, resultErr)
+			return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg, mark)
+		}
+		if parsed.errMsg != "" {
+			var marks []metav1.Condition
+			if isHarnessDiagnosticRun(agentRun) {
+				marks = append(marks, classifyHarnessErrorCondition(parsed.errMsg))
+			}
+			hasPostRunHooks := agentRun.Spec.Lifecycle != nil && len(agentRun.Spec.Lifecycle.PostRun) > 0
+			if hasPostRunHooks {
+				return r.startPostRun(ctx, log, agentRun, 1, parsed.errMsg, nil, marks...)
+			}
+			return ctrl.Result{}, r.failRun(ctx, agentRun, parsed.errMsg, marks...)
 		}
 		r.extractAndPersistMemory(ctx, log, agentRun)
 		hasPostRunHooks := agentRun.Spec.Lifecycle != nil && len(agentRun.Spec.Lifecycle.PostRun) > 0
 		if hasPostRunHooks {
-			return r.startPostRun(ctx, log, agentRun, 0, result, usage)
+			return r.startPostRun(ctx, log, agentRun, 0, parsed.result, parsed.usage)
 		}
-		return r.succeedRun(ctx, agentRun, result, usage)
+		return r.succeedRun(ctx, agentRun, parsed.result, parsed.usage)
 
 	case "Failed", "Error":
 		// Try to extract the structured result from pod logs first — the
 		// agent-runner writes a detailed error there. Fall back to the
 		// Sandbox condition message if pod logs aren't available.
-		_, resultErr, _, _ := r.extractResultFromPod(ctx, log, agentRun)
+		parsed, logsRead := r.extractDetailedResultFromPod(ctx, log, agentRun)
+		resultErr := parsed.errMsg
+		if resultErr == "" && isHarnessDiagnosticRun(agentRun) && logsRead && parsed.hasBrokenMarker() {
+			resultErr = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
+		}
 		if resultErr == "" {
 			resultErr = sandboxConditionMessage(sandbox.Object)
 		}
 		if resultErr == "" {
 			resultErr = fmt.Sprintf("sandbox CR entered phase %q", phase)
 		}
+		var marks []metav1.Condition
+		if isHarnessDiagnosticRun(agentRun) {
+			marks = append(marks, r.diagnoseHarnessFailure(ctx, agentRun, nil, parsed, logsRead, resultErr))
+		}
 		hasPostRunHooks := agentRun.Spec.Lifecycle != nil && len(agentRun.Spec.Lifecycle.PostRun) > 0
 		if hasPostRunHooks {
-			return r.startPostRun(ctx, log, agentRun, 1, resultErr, nil)
+			return r.startPostRun(ctx, log, agentRun, 1, resultErr, nil, marks...)
 		}
-		return ctrl.Result{}, r.failRun(ctx, agentRun, resultErr)
+		return ctrl.Result{}, r.failRun(ctx, agentRun, resultErr, marks...)
 
 	case "Suspended":
 		log.Info("Agent Sandbox is suspended")
