@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.13.2](https://github.com/sympozium-ai/sympozium/compare/v0.13.1...v0.13.2) (2026-12-24)
+
+
+### Features
+
+* **agent-runner:** add OpenAI Responses API provider path ([#722](https://github.com/sympozium-ai/sympozium/issues/722)) ([ec7d626](https://github.com/sympozium-ai/sympozium/commit/ec7d6265d87d0edd4ec2a194265803379d7f2d7f))
+* **controller:** emit deduplicated Kubernetes events on Celln pre-admission refusals ([#738](https://github.com/sympozium-ai/sympozium/issues/738)) ([d555c20](https://github.com/sympozium-ai/sympozium/commit/d555c20c77ab60dc8d408747b2f8f016ba14af36))
+* **controller:** opt-in controller-managed ServiceAccount per Agent for cloud workload identity ([#734](https://github.com/sympozium-ai/sympozium/issues/734)) ([a130777](https://github.com/sympozium-ai/sympozium/commit/a1307772dee27eae66fdb0f39fccbbe5f433712f))
+* **ensemble:** designate channel receiver persona and route [@mentions](https://github.com/mentions) ([#739](https://github.com/sympozium-ai/sympozium/issues/739)) ([03899b0](https://github.com/sympozium-ai/sympozium/commit/03899b0ac6c2d7d2e5ebf7461fdeaed44bd5a698))
+* **harness:** make writable HOME volume size configurable on AgentRuntime ([#740](https://github.com/sympozium-ai/sympozium/issues/740)) ([15c94e6](https://github.com/sympozium-ai/sympozium/commit/15c94e6788aa7479e6a31c68f8d0aba09f7173cc))
+
+
+### Bug Fixes
+
+* **ipc:** replace 3s bridge startup sleep with readiness signal ([#729](https://github.com/sympozium-ai/sympozium/issues/729)) ([0b19e89](https://github.com/sympozium-ai/sympozium/commit/0b19e89fc773c256d7d5d17809434a3f49dfc78c))
+* **ipc:** write output JSON atomically and retry incomplete reads in bridge ([#736](https://github.com/sympozium-ai/sympozium/issues/736)) ([f7d8bea](https://github.com/sympozium-ai/sympozium/commit/f7d8beab63436be7759b37e4ecd243e7a93e0d38))
+* **mcpbridge:** fix SSE response matching, tools/list pagination, and notify headers ([#733](https://github.com/sympozium-ai/sympozium/issues/733)) ([9a24625](https://github.com/sympozium-ai/sympozium/commit/9a246250b8c22d81771fc03d78219d4ee10aab75))
+* **skilltools:** prevent exec ID collisions, publish IPC requests atomically, and align JSON-RPC notifications ([#735](https://github.com/sympozium-ai/sympozium/issues/735)) ([cc64661](https://github.com/sympozium-ai/sympozium/commit/cc64661de6d9412cdbc38f78abbeac15e1af7739))
+* **webproxy:** handle skipped AgentRuns while waiting for responses ([#732](https://github.com/sympozium-ai/sympozium/issues/732)) ([2cafaea](https://github.com/sympozium-ai/sympozium/commit/2cafaea0f8277e0df0c16745e54945b43161114a))
+
 ## [0.13.1](https://github.com/sympozium-ai/sympozium/compare/v0.13.0...v0.13.1) (2026-12-11)
 
 
