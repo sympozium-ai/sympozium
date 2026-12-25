@@ -387,6 +387,68 @@ func TestHarnessDiagnostics_AdapterStartupFailed(t *testing.T) {
 			t.Errorf("message = %q, want OOMKilled and resources guidance", c.Message)
 		}
 	})
+
+	t.Run("oom-killed-while-printing-marker-is-not-masked-as-invalid-result", func(t *testing.T) {
+		run, job, pod := newRunningHarnessFixture("startup-oom-truncated-marker", nil, nil)
+		job.Status.Failed = 1
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: "agent",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 137, Reason: "OOMKilled",
+			}},
+		}}
+		r := newAgentRunTestReconciler(t, run, job, pod)
+		r.Clientset = &podLogs{
+			Interface: kubefake.NewSimpleClientset(),
+			byPod:     map[string]string{pod.Name: resultMarkerStart + `{"status":"success","response":"partial`},
+		}
+
+		if _, err := r.reconcileRunning(context.Background(), logr.Discard(), run); err != nil {
+			t.Fatalf("reconcileRunning: %v", err)
+		}
+		var stored sympoziumv1alpha1.AgentRun
+		if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(run), &stored); err != nil {
+			t.Fatalf("get run: %v", err)
+		}
+		c := requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonAdapterStartupFailed)
+		if !strings.Contains(c.Message, "OOM-killed") {
+			t.Errorf("message = %q, want OOM-killed cause", c.Message)
+		}
+		if strings.Contains(stored.Status.Error, "invalid result") {
+			t.Errorf("status.error = %q, must not blame invalid result when pod was OOM-killed", stored.Status.Error)
+		}
+	})
+
+	t.Run("exit-137-without-oom-reason-does-not-claim-oom-killed", func(t *testing.T) {
+		run, job, pod := newRunningHarnessFixture("startup-sigkill-137", nil, nil)
+		job.Status.Failed = 1
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: "agent",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 137, Reason: "Error",
+			}},
+		}}
+		r := newAgentRunTestReconciler(t, run, job, pod)
+		r.Clientset = &podLogs{
+			Interface: kubefake.NewSimpleClientset(),
+			byPod:     map[string]string{pod.Name: resultMarkerStart + `{"status":"success","response":"cut off`},
+		}
+
+		if _, err := r.reconcileRunning(context.Background(), logr.Discard(), run); err != nil {
+			t.Fatalf("reconcileRunning: %v", err)
+		}
+		var stored sympoziumv1alpha1.AgentRun
+		if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(run), &stored); err != nil {
+			t.Fatalf("get run: %v", err)
+		}
+		c := requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonAdapterStartupFailed)
+		if !strings.Contains(c.Message, "exit code 137") {
+			t.Errorf("message = %q, want exit code 137 detail", c.Message)
+		}
+		if strings.Contains(strings.ToLower(c.Message), "oom") {
+			t.Errorf("message = %q, must not claim OOM when terminated reason is not OOMKilled", c.Message)
+		}
+	})
 }
 
 func TestHarnessDiagnostics_MCPInitializationFailed(t *testing.T) {
@@ -436,14 +498,86 @@ func TestHarnessDiagnostics_MCPInitializationFailed(t *testing.T) {
 		requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonMCPInitFailed)
 	})
 
-	t.Run("adapter-reported-mcp-init-error", func(t *testing.T) {
-		run, job, pod := newRunningHarnessFixture("mcp-adapter-err-run", nil, nil)
-		job.Status.Failed = 1
+	t.Run("controller-reserved-sympozium-mcp-prefix", func(t *testing.T) {
+		cond := classifyHarnessErrorCondition(`mcpServer "sympozium-custom" uses the reserved "sympozium" name prefix, which Sympozium uses for the servers it injects itself (e.g. "sympozium-skills"); rename it`)
+		if cond.Reason != sympoziumv1alpha1.HarnessReasonMCPInitFailed {
+			t.Fatalf("reason = %q, want %q", cond.Reason, sympoziumv1alpha1.HarnessReasonMCPInitFailed)
+		}
+	})
+}
+
+func TestHarnessDiagnostics_AdapterErrorFixedReason(t *testing.T) {
+	cases := []struct {
+		name     string
+		exitZero bool
+		errText  string
+	}{
+		{
+			name:    "failed-job-mentioning-sympozium-skills",
+			errText: "model error while reading sympozium-skills output at http://127.0.0.1:8771/",
+		},
+		{
+			name:    "failed-job-mentioning-denied-by-policy",
+			errText: "upstream provider returned 403: request denied by policy",
+		},
+		{
+			name:     "exit-0-error-mentioning-contract-version",
+			exitZero: true,
+			errText:  "unsupported SYMPOZIUM_HARNESS_CONTRACT_VERSION v2",
+		},
+		{
+			name:     "exit-0-error-mentioning-denied-by-policy",
+			exitZero: true,
+			errText:  "harness exited 1: tool output said denied by policy while calling sympozium-skills",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run, job, pod := newRunningHarnessFixture("adapter-err-"+tc.name, nil, nil)
+			if tc.exitZero {
+				job.Status.Succeeded = 1
+			} else {
+				job.Status.Failed = 1
+			}
+			r := newAgentRunTestReconciler(t, run, job, pod)
+			r.Clientset = &podLogs{
+				Interface: kubefake.NewSimpleClientset(),
+				byPod: map[string]string{
+					pod.Name: resultMarkerStart + `{"status":"error","error":` + `"` + tc.errText + `"` + `}` + resultMarkerEnd,
+				},
+			}
+
+			if _, err := r.reconcileRunning(context.Background(), logr.Discard(), run); err != nil {
+				t.Fatalf("reconcileRunning: %v", err)
+			}
+			var stored sympoziumv1alpha1.AgentRun
+			if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(run), &stored); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if stored.Status.Phase != sympoziumv1alpha1.AgentRunPhaseFailed {
+				t.Fatalf("phase = %q, want Failed", stored.Status.Phase)
+			}
+			if stored.Status.Error != tc.errText {
+				t.Errorf("status.error = %q, want %q", stored.Status.Error, tc.errText)
+			}
+			requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonAdapterError)
+		})
+	}
+
+	t.Run("lingering-sidecars-exit-0-error-uses-fixed-reason", func(t *testing.T) {
+		run, job, pod := newRunningHarnessFixture("sidecar-exit0-adapter-err", nil, nil)
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "k8s-ops"})
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: "agent", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
+			{Name: "ipc-bridge", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			{Name: "k8s-ops", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		}
 		r := newAgentRunTestReconciler(t, run, job, pod)
 		r.Clientset = &podLogs{
 			Interface: kubefake.NewSimpleClientset(),
 			byPod: map[string]string{
-				pod.Name: resultMarkerStart + `{"status":"error","error":"MCP initialization failed for sympozium-skills at http://127.0.0.1:8771/"}` + resultMarkerEnd,
+				pod.Name: resultMarkerStart + `{"status":"error","error":"denied by policy while calling sympozium-skills"}` + resultMarkerEnd,
 			},
 		}
 
@@ -454,7 +588,10 @@ func TestHarnessDiagnostics_MCPInitializationFailed(t *testing.T) {
 		if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(run), &stored); err != nil {
 			t.Fatalf("get run: %v", err)
 		}
-		requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonMCPInitFailed)
+		if stored.Status.Phase != sympoziumv1alpha1.AgentRunPhaseFailed {
+			t.Fatalf("phase = %q, want Failed", stored.Status.Phase)
+		}
+		requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonAdapterError)
 	})
 }
 
@@ -521,7 +658,7 @@ func TestHarnessDiagnostics_InvalidResult(t *testing.T) {
 		r := newAgentRunTestReconciler(t, run, job, pod)
 		r.Clientset = &podLogs{
 			Interface: kubefake.NewSimpleClientset(),
-			byPod:     map[string]string{pod.Name: resultMarkerStart + `{"status":"error","error":"unsupported SYMPOZIUM_HARNESS_CONTRACT_VERSION v2"}` + resultMarkerEnd},
+			byPod:     map[string]string{pod.Name: resultMarkerStart + `{"status":"error","error":"model call failed"}` + resultMarkerEnd},
 		}
 
 		if _, err := r.reconcileRunning(context.Background(), logr.Discard(), run); err != nil {
@@ -534,7 +671,7 @@ func TestHarnessDiagnostics_InvalidResult(t *testing.T) {
 		if stored.Status.Phase != sympoziumv1alpha1.AgentRunPhaseFailed {
 			t.Fatalf("phase = %q, want Failed when adapter reports status=error", stored.Status.Phase)
 		}
-		requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonPreflightFailed)
+		requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonAdapterError)
 	})
 
 	t.Run("lingering-sidecars-exit0-missing-marker", func(t *testing.T) {
@@ -646,6 +783,36 @@ func TestHarnessDiagnostics_Timeout(t *testing.T) {
 			Reason: "DeadlineExceeded",
 		}}
 		r := newAgentRunTestReconciler(t, run, job, pod)
+
+		if _, err := r.reconcileRunning(context.Background(), logr.Discard(), run); err != nil {
+			t.Fatalf("reconcileRunning: %v", err)
+		}
+		var stored sympoziumv1alpha1.AgentRun
+		if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(run), &stored); err != nil {
+			t.Fatalf("get run: %v", err)
+		}
+		requireCondition(t, stored.Status.Conditions, sympoziumv1alpha1.AgentRunHarnessDiagnosticCondition, metav1.ConditionTrue, sympoziumv1alpha1.HarnessReasonTimeout)
+	})
+
+	t.Run("job-deadline-exceeded-with-sigkill-137-and-truncated-marker", func(t *testing.T) {
+		run, job, pod := newRunningHarnessFixture("timeout-deadline-sigkill", nil, nil)
+		job.Status.Failed = 1
+		job.Status.Conditions = []batchv1.JobCondition{{
+			Type:   batchv1.JobFailed,
+			Status: corev1.ConditionTrue,
+			Reason: "DeadlineExceeded",
+		}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: "agent",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 137, Reason: "Error",
+			}},
+		}}
+		r := newAgentRunTestReconciler(t, run, job, pod)
+		r.Clientset = &podLogs{
+			Interface: kubefake.NewSimpleClientset(),
+			byPod:     map[string]string{pod.Name: resultMarkerStart + `{"status":"success","response":"cut`},
+		}
 
 		if _, err := r.reconcileRunning(context.Background(), logr.Discard(), run); err != nil {
 			t.Fatalf("reconcileRunning: %v", err)

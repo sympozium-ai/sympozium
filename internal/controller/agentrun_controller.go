@@ -1471,7 +1471,7 @@ func (r *AgentRunReconciler) observeJob(ctx context.Context, log logr.Logger, ag
 				return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg, mark)
 			}
 			if parsed.errMsg != "" {
-				mark := classifyHarnessErrorCondition(parsed.errMsg)
+				mark := harnessAdapterErrorCondition(parsed.errMsg)
 				r.extractAndPersistMemory(ctx, log, agentRun)
 				r.persistFailureMemory(ctx, log, agentRun, parsed.errMsg)
 				if hasPostRunHooks {
@@ -1506,12 +1506,14 @@ func (r *AgentRunReconciler) observeJob(ctx context.Context, log logr.Logger, ag
 		errMsg := "Job failed"
 		if parsed.errMsg != "" {
 			errMsg = parsed.errMsg
-		} else if isHarnessDiagnosticRun(agentRun) && logsRead && parsed.hasBrokenMarker() {
-			errMsg = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
 		}
 		var marks []metav1.Condition
 		if isHarnessDiagnosticRun(agentRun) {
-			marks = append(marks, r.diagnoseHarnessFailure(ctx, agentRun, job, parsed, logsRead, errMsg))
+			diag := r.diagnoseHarnessFailure(ctx, agentRun, job, parsed, logsRead, errMsg)
+			marks = append(marks, diag)
+			if parsed.errMsg == "" && diag.Reason == sympoziumv1alpha1.HarnessReasonInvalidResult {
+				errMsg = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
+			}
 		}
 		r.extractAndPersistMemory(ctx, log, agentRun)
 		r.persistFailureMemory(ctx, log, agentRun, errMsg)
@@ -1550,7 +1552,7 @@ func (r *AgentRunReconciler) observeJob(ctx context.Context, log logr.Logger, ag
 						return ctrl.Result{}, r.failRun(ctx, agentRun, errMsg, mark)
 					}
 					if parsed.errMsg != "" {
-						mark := classifyHarnessErrorCondition(parsed.errMsg)
+						mark := harnessAdapterErrorCondition(parsed.errMsg)
 						r.extractAndPersistMemory(ctx, log, agentRun)
 						r.persistFailureMemory(ctx, log, agentRun, parsed.errMsg)
 						if hasPostRunHooks {
@@ -1574,12 +1576,14 @@ func (r *AgentRunReconciler) observeJob(ctx context.Context, log logr.Logger, ag
 			parsed, logsRead := r.extractDetailedResultFromPod(ctx, log, agentRun)
 			if parsed.errMsg != "" {
 				errMsg = parsed.errMsg
-			} else if harnessRun(agentRun) && logsRead && parsed.hasBrokenMarker() {
-				errMsg = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
 			}
 			var marks []metav1.Condition
-			if harnessRun(agentRun) {
-				marks = append(marks, r.diagnoseHarnessFailure(ctx, agentRun, job, parsed, logsRead, errMsg))
+			if isHarnessDiagnosticRun(agentRun) {
+				diag := r.diagnoseHarnessFailure(ctx, agentRun, job, parsed, logsRead, errMsg)
+				marks = append(marks, diag)
+				if parsed.errMsg == "" && diag.Reason == sympoziumv1alpha1.HarnessReasonInvalidResult {
+					errMsg = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
+				}
 			}
 			r.extractAndPersistMemory(ctx, log, agentRun)
 			r.persistFailureMemory(ctx, log, agentRun, errMsg)

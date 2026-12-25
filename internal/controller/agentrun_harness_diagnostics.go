@@ -99,9 +99,11 @@ func harnessRecoveryGuidance(reason string) string {
 	case sympoziumv1alpha1.HarnessReasonPreflightFailed:
 		return "Fix the AgentRuntime or AgentRun spec (verify AgentRuntime is Ready with an @sha256: digest, declared capabilities, supported fields, and preRun hooks) and recreate the run."
 	case sympoziumv1alpha1.HarnessReasonAdapterStartupFailed:
-		return "Inspect the agent container logs and pod events; verify the image runs as non-root UID 1000 with readOnlyRootFilesystem, writes only under $HOME, /workspace, /ipc/output, or /tmp, has a valid ENTRYPOINT, and increase AgentRuntime.spec.resources if OOM-killed."
+		return "Inspect the agent container logs and pod events; verify the image runs as non-root UID 1000 with readOnlyRootFilesystem, writes only under $HOME, /workspace, /ipc/output, or /tmp, has a valid ENTRYPOINT, and increase AgentRuntime.spec.resources if the container ran out of memory."
+	case sympoziumv1alpha1.HarnessReasonAdapterError:
+		return "Inspect AgentRun status.error and the agent container logs to diagnose the error reported by the adapter or underlying model."
 	case sympoziumv1alpha1.HarnessReasonMCPInitFailed:
-		return "Inspect the skill-tools init container logs and MCP_CONFIG_PATH (/config/mcp/mcp-servers.json); verify the mcp-bridge image is pullable, no mcpServers entry uses the reserved sympozium* prefix, and the adapter connects to the loopback sympozium-skills server."
+		return "Inspect the skill-tools init container logs and MCP_CONFIG_PATH (/config/mcp/mcp-servers.json); verify the mcp-bridge image is pullable and no mcpServers entry uses the reserved sympozium* prefix."
 	case sympoziumv1alpha1.HarnessReasonInvalidResult:
 		return "Update the adapter to emit valid JSON between __SYMPOZIUM_RESULT__ and __SYMPOZIUM_END__ (using a JSON encoder such as jq --arg) with status set to success, error, or skipped, and write $SYMPOZIUM_RESULT_PATH."
 	case sympoziumv1alpha1.HarnessReasonTimeout:
@@ -126,8 +128,17 @@ func formatHarnessDiagnosticMessage(reason, detail string) string {
 	return detail + ". " + guidance
 }
 
-// classifyHarnessErrorCondition classifies a one-shot harness error message
-// into one of the stable harness failure categories.
+// harnessAdapterErrorCondition records an error reported by the adapter itself
+// (via a status:"error" result payload or container logs). Adapter output is
+// untrusted and always maps to the single fixed HarnessReasonAdapterError
+// category rather than letting arbitrary output select another reason.
+func harnessAdapterErrorCondition(detail string) metav1.Condition {
+	return harnessFailureCondition(sympoziumv1alpha1.HarnessReasonAdapterError, detail)
+}
+
+// classifyHarnessErrorCondition classifies a controller-written one-shot
+// harness error message into one of the stable harness failure categories.
+// Do not pass adapter-reported output here; use harnessAdapterErrorCondition.
 func classifyHarnessErrorCondition(errMsg string) metav1.Condition {
 	reason := classifyHarnessErrorReason(errMsg)
 	return harnessFailureCondition(reason, errMsg)
@@ -175,8 +186,6 @@ func isHarnessPolicyError(lower string) bool {
 		"not declared in agent",
 		"not allowed by origin",
 		"secret is not granted",
-		"denied by policy",
-		"admission denied",
 	} {
 		if strings.Contains(lower, needle) {
 			return true
@@ -202,17 +211,8 @@ func isHarnessImagePullError(lower string) bool {
 
 func isHarnessMCPError(lower string) bool {
 	for _, needle := range []string{
-		"mcp initialization",
-		"mcp init",
-		"initialize mcp",
-		"failed to connect to mcp",
-		"sympozium-skills",
-		"skill-tools",
-		"mcp-bridge",
-		"mcp_config_path",
-		"mcp-servers.json",
-		"127.0.0.1:8771",
 		"creating mcp configmap",
+		"creating sidecar tools configmap",
 		"uses the reserved \"sympozium\" name prefix",
 		"reserved \"sympozium\" name prefix",
 	} {
@@ -225,12 +225,8 @@ func isHarnessMCPError(lower string) bool {
 
 func isHarnessInvalidResultError(lower string) bool {
 	for _, needle := range []string{
-		"__sympozium_result__",
-		"__sympozium_end__",
-		"invalid result",
-		"malformed json inside",
-		"unrecognized result status",
-		"missing result marker",
+		"harness adapter exited 0 with",
+		"harness adapter produced invalid result",
 	} {
 		if strings.Contains(lower, needle) {
 			return true
@@ -255,8 +251,8 @@ func isHarnessPreflightError(lower string) bool {
 		"digest-pinned",
 		"must include a sha256 digest",
 		"does not support [",
-		"contract version",
-		"sympozium_harness_contract_version",
+		"uses contract",
+		"is session-only",
 		"homesizelimit",
 		"gate hook validation failed",
 		"harness image changed between attempts",
@@ -374,10 +370,20 @@ func diagnoseHarnessPodStatus(pod *corev1.Pod, onTerminal bool) (*metav1.Conditi
 		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
 			term := cs.State.Terminated
 			switch {
-			case term.Reason == "OOMKilled" || term.ExitCode == 137:
+			case term.Reason == "OOMKilled":
 				cond := harnessFailureCondition(
 					sympoziumv1alpha1.HarnessReasonAdapterStartupFailed,
 					fmt.Sprintf("adapter container was OOM-killed (exit code %d)", term.ExitCode),
+				)
+				return &cond, false
+			case term.ExitCode == 137:
+				detail := "adapter container was terminated with exit code 137 (SIGKILL)"
+				if extra := firstNonEmpty(term.Message, term.Reason); extra != "" {
+					detail = fmt.Sprintf("%s: %s", detail, extra)
+				}
+				cond := harnessFailureCondition(
+					sympoziumv1alpha1.HarnessReasonAdapterStartupFailed,
+					detail,
 				)
 				return &cond, false
 			case term.Reason == "StartError" || term.Reason == "ContainerCannotRun" || term.ExitCode == 126 || term.ExitCode == 127:
@@ -439,8 +445,10 @@ func jobFailedByDeadline(job *batchv1.Job) bool {
 }
 
 // diagnoseHarnessFailure chooses the most specific failure category for a
-// failed one-shot harness run using result parsing, pod container states, Job
-// conditions, and error text.
+// failed one-shot harness run. Pod container states and Job deadlines are
+// checked before broken result markers so crashes such as OOMKilled while
+// printing a result are not masked as InvalidResult. Errors reported by the
+// adapter itself always map to the fixed HarnessReasonAdapterError category.
 func (r *AgentRunReconciler) diagnoseHarnessFailure(
 	ctx context.Context,
 	agentRun *sympoziumv1alpha1.AgentRun,
@@ -449,17 +457,23 @@ func (r *AgentRunReconciler) diagnoseHarnessFailure(
 	logsRead bool,
 	errMsg string,
 ) metav1.Condition {
+	deadlineExceeded := jobFailedByDeadline(job)
+	if podCond, _ := r.diagnoseHarnessPod(ctx, agentRun, true); podCond != nil {
+		// When a Job hits activeDeadlineSeconds, kubelet terminates the pod
+		// (often via SIGKILL / exit code 137). Preserve Timeout unless the pod
+		// recorded a distinct fault such as ImagePullFailed or OOMKilled.
+		if !deadlineExceeded || !strings.Contains(podCond.Message, "exit code 137 (SIGKILL)") {
+			return *podCond
+		}
+	}
+	if deadlineExceeded {
+		return harnessFailureCondition(sympoziumv1alpha1.HarnessReasonTimeout, "Job exceeded its active deadline")
+	}
 	if logsRead && parsed.hasBrokenMarker() {
 		return harnessFailureCondition(sympoziumv1alpha1.HarnessReasonInvalidResult, parsed.parseDetail)
 	}
-	if podCond, _ := r.diagnoseHarnessPod(ctx, agentRun, true); podCond != nil {
-		return *podCond
-	}
-	if jobFailedByDeadline(job) {
-		return harnessFailureCondition(sympoziumv1alpha1.HarnessReasonTimeout, "Job exceeded its active deadline")
-	}
 	if parsed.errMsg != "" {
-		return classifyHarnessErrorCondition(parsed.errMsg)
+		return harnessAdapterErrorCondition(parsed.errMsg)
 	}
 	if errMsg != "" && errMsg != "Job failed" {
 		return classifyHarnessErrorCondition(errMsg)

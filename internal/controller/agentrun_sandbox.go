@@ -279,7 +279,7 @@ func (r *AgentRunReconciler) reconcileRunningAgentSandbox(
 		if parsed.errMsg != "" {
 			var marks []metav1.Condition
 			if isHarnessDiagnosticRun(agentRun) {
-				marks = append(marks, classifyHarnessErrorCondition(parsed.errMsg))
+				marks = append(marks, harnessAdapterErrorCondition(parsed.errMsg))
 			}
 			hasPostRunHooks := agentRun.Spec.Lifecycle != nil && len(agentRun.Spec.Lifecycle.PostRun) > 0
 			if hasPostRunHooks {
@@ -300,9 +300,6 @@ func (r *AgentRunReconciler) reconcileRunningAgentSandbox(
 		// Sandbox condition message if pod logs aren't available.
 		parsed, logsRead := r.extractDetailedResultFromPod(ctx, log, agentRun)
 		resultErr := parsed.errMsg
-		if resultErr == "" && isHarnessDiagnosticRun(agentRun) && logsRead && parsed.hasBrokenMarker() {
-			resultErr = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
-		}
 		if resultErr == "" {
 			resultErr = sandboxConditionMessage(sandbox.Object)
 		}
@@ -311,7 +308,11 @@ func (r *AgentRunReconciler) reconcileRunningAgentSandbox(
 		}
 		var marks []metav1.Condition
 		if isHarnessDiagnosticRun(agentRun) {
-			marks = append(marks, r.diagnoseHarnessFailure(ctx, agentRun, nil, parsed, logsRead, resultErr))
+			diag := r.diagnoseHarnessFailure(ctx, agentRun, nil, parsed, logsRead, resultErr)
+			marks = append(marks, diag)
+			if parsed.errMsg == "" && diag.Reason == sympoziumv1alpha1.HarnessReasonInvalidResult {
+				resultErr = fmt.Sprintf("harness adapter produced invalid result: %s", parsed.parseDetail)
+			}
 		}
 		hasPostRunHooks := agentRun.Spec.Lifecycle != nil && len(agentRun.Spec.Lifecycle.PostRun) > 0
 		if hasPostRunHooks {

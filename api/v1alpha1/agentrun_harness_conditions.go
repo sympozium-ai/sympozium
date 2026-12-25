@@ -34,8 +34,12 @@ const (
 	// to start or exited abnormally without completing the result contract.
 	HarnessReasonAdapterStartupFailed = "AdapterStartupFailed"
 
-	// HarnessReasonMCPInitFailed indicates the SkillPack MCP sidecar or MCP
-	// registry/client initialization failed.
+	// HarnessReasonAdapterError indicates the adapter ran and reported an error
+	// through the result contract (status: "error") or its container logs.
+	HarnessReasonAdapterError = "AdapterError"
+
+	// HarnessReasonMCPInitFailed indicates the SkillPack MCP sidecar or
+	// controller-managed MCP configuration failed to initialize.
 	HarnessReasonMCPInitFailed = "MCPInitializationFailed"
 
 	// HarnessReasonInvalidResult indicates the adapter finished without a valid
