@@ -108,7 +108,13 @@ export function RunsPage() {
   const gateVerdict = useGateVerdict();
   const [open, setOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
-  const [search, setSearch] = useState("");
+  const search = searchParams.get("search") || "";
+  const setSearch = (value: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (value) next.set("search", value);
+    else next.delete("search");
+    setSearchParams(next, { replace: true });
+  };
   const { isUnseen, markAllSeen } = useRunsSeen();
   const markedRef = useRef(false);
   const [form, setForm] = useState({
@@ -175,7 +181,10 @@ export function RunsPage() {
         setRequireToolCall(!!execution.enduring.requireToolCall);
       }
       setOpen(true);
-      setSearchParams({}, { replace: true });
+      const next = new URLSearchParams(searchParams);
+      next.delete("create");
+      next.delete("agent");
+      setSearchParams(next, { replace: true });
     }
   }, [searchParams, setSearchParams, instances.data, instances.isLoading]);
 
