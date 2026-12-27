@@ -57,8 +57,8 @@ describe("Create Agent → Celln: the Agent's own model backend", () => {
     cy.get('[data-testid="wizard-steps"] [data-step]').then(($steps) => {
       expect([...$steps].map((el) => el.getAttribute("data-step"))).to.deep.equal(["name", "plane", "provider", "apikey", "model", "confirm"]);
     });
-    cy.get('[data-testid="celln-provider-grid"] button').should("have.length", 13);
-    for (const label of ["OpenAI", "Anthropic", "OpenRouter", "DeepSeek", "Mistral", "Groq", "Google", "xAI", "Ollama", "llama-server", "LM Studio", "vLLM", "Custom"]) {
+    cy.get('[data-testid="celln-provider-grid"] button').should("have.length", 14);
+    for (const label of ["OpenAI", "Anthropic", "OpenRouter", "TrustedRouter", "DeepSeek", "Mistral", "Groq", "Google", "xAI", "Ollama", "llama-server", "LM Studio", "vLLM", "Custom"]) {
       cy.get('[data-testid="celln-provider-grid"]').contains("button", label).should("exist");
     }
     cy.get('[data-testid="celln-route-select"]').should("not.exist");

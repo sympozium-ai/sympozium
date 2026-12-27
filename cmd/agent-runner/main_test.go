@@ -1437,6 +1437,9 @@ func TestResolveProviderAPIKey(t *testing.T) {
 		{"console PROVIDER_API_KEY", "custom", map[string]string{"PROVIDER_API_KEY": "p"}, "p"},
 		{"generic before other providers", "custom", map[string]string{"API_KEY": "g", "OPENAI_API_KEY": "o"}, "g"},
 		{"provider case-insensitive", "XAI", map[string]string{"OPENAI_API_KEY": "o", "XAI_API_KEY": "x"}, "x"},
+		{"trustedrouter own key", "trustedrouter", map[string]string{"OPENAI_API_KEY": "o", "TRUSTEDROUTER_API_KEY": "t"}, "t"},
+		{"trustedrouter key stored by the console", "trustedrouter", map[string]string{"OPENAI_API_KEY": "o"}, "o"},
+		{"trustedrouter never takes another provider's key", "trustedrouter", map[string]string{"OPENROUTER_API_KEY": "r", "ANTHROPIC_API_KEY": "a"}, ""},
 		{"none", "openai", map[string]string{}, ""},
 	}
 	for _, tt := range tests {

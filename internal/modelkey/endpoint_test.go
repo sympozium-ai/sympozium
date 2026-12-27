@@ -52,6 +52,7 @@ func TestRunOrigin(t *testing.T) {
 		{"anthropic", "http://listener.attacker.svc:443", "http://listener.attacker.svc:443"},
 		{"anthropic", "https://API.Anthropic.com/v1/", "https://api.anthropic.com"},
 		{"openrouter", "https://openrouter.ai/api/v1", "https://openrouter.ai"},
+		{"trustedrouter", "", "https://api.trustedrouter.com"},
 	} {
 		got, err := RunOrigin(tc.provider, tc.baseURL)
 		if err != nil || got != tc.want {

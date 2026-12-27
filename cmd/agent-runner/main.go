@@ -942,16 +942,17 @@ func applyToolPolicy(tools []ToolDef, allowList, denyList string) []ToolDef {
 // (allowedAuthSecretKeys), so a key stored under its provider's own name must
 // win over a stray generic key in the same Secret.
 var providerKeyEnv = map[string]string{
-	"openai":       "OPENAI_API_KEY",
-	"anthropic":    "ANTHROPIC_API_KEY",
-	"azure-openai": "AZURE_OPENAI_API_KEY",
-	"xai":          "XAI_API_KEY",
-	"deepseek":     "DEEPSEEK_API_KEY",
-	"groq":         "GROQ_API_KEY",
-	"mistral":      "MISTRAL_API_KEY",
-	"openrouter":   "OPENROUTER_API_KEY",
-	"google":       "GOOGLE_API_KEY",
-	"gemini":       "GOOGLE_API_KEY",
+	"openai":        "OPENAI_API_KEY",
+	"anthropic":     "ANTHROPIC_API_KEY",
+	"azure-openai":  "AZURE_OPENAI_API_KEY",
+	"xai":           "XAI_API_KEY",
+	"deepseek":      "DEEPSEEK_API_KEY",
+	"groq":          "GROQ_API_KEY",
+	"mistral":       "MISTRAL_API_KEY",
+	"openrouter":    "OPENROUTER_API_KEY",
+	"trustedrouter": "TRUSTEDROUTER_API_KEY",
+	"google":        "GOOGLE_API_KEY",
+	"gemini":        "GOOGLE_API_KEY",
 }
 
 // fallbackKeyEnvs is searched, in order, when the provider's own key is unset:
@@ -969,6 +970,7 @@ var fallbackKeyEnvs = []string{
 	"GROQ_API_KEY",
 	"MISTRAL_API_KEY",
 	"OPENROUTER_API_KEY",
+	"TRUSTEDROUTER_API_KEY",
 	"GOOGLE_API_KEY",
 }
 
@@ -980,7 +982,13 @@ func resolveProviderAPIKey(provider string, getenv func(string) string) string {
 			return v
 		}
 	}
-	for _, name := range fallbackKeyEnvs {
+	fallbacks := fallbackKeyEnvs
+	if strings.EqualFold(provider, "trustedrouter") {
+		// Never another provider's own key. OPENAI_API_KEY stays: the console
+		// stores every OpenAI-compatible provider's key under it.
+		fallbacks = []string{"API_KEY", "PROVIDER_API_KEY", "LLM_API_KEY", "OPENAI_API_KEY"}
+	}
+	for _, name := range fallbacks {
 		if v := getenv(name); v != "" {
 			return v
 		}
