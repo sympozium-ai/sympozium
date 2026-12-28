@@ -219,7 +219,9 @@ The web dashboard provides a graphical interface for **all** Sympozium actions:
 - **Agents → Chat / Harness** — start or resume a persistent conversation:
   an AgentHarness session (Pi, Hermes) or an enduring Celln conversation
   (with **Answer once** for one-shots)
-- **Runs** — view all AgentRuns, inspect logs, create new runs
+- **Runs** — view all AgentRuns, inspect logs, create new runs. Search by
+  run name, agent name, or task text. The URL keeps the filter, so you can
+  bookmark a search or follow **View all runs** from an agent's Runs tab.
 - **Harnesses** — inspect administrator-approved harness runtimes and advanced
   session state
 - **Policies** — browse SympoziumPolicy rules
