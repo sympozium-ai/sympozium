@@ -115,13 +115,14 @@ func isReasoningEffortUnsupportedErr(err error) bool {
 // providers, used when MODEL_BASE_URL is empty. Their origins must match
 // internal/modelkey's RunnerDefaultOrigin, which decides where a key may go.
 var hostedDefaultBaseURLs = map[string]string{
-	"xai":        "https://api.x.ai/v1",
-	"groq":       "https://api.groq.com/openai/v1",
-	"mistral":    "https://api.mistral.ai/v1",
-	"deepseek":   "https://api.deepseek.com/v1",
-	"openrouter": "https://openrouter.ai/api/v1",
-	"google":     "https://generativelanguage.googleapis.com/v1beta/openai",
-	"gemini":     "https://generativelanguage.googleapis.com/v1beta/openai",
+	"xai":           "https://api.x.ai/v1",
+	"groq":          "https://api.groq.com/openai/v1",
+	"mistral":       "https://api.mistral.ai/v1",
+	"deepseek":      "https://api.deepseek.com/v1",
+	"openrouter":    "https://openrouter.ai/api/v1",
+	"trustedrouter": "https://api.trustedrouter.com/v1",
+	"google":        "https://generativelanguage.googleapis.com/v1beta/openai",
+	"gemini":        "https://generativelanguage.googleapis.com/v1beta/openai",
 }
 
 // newOpenAIClient configures an OpenAI SDK client with Sympozium's retry,
@@ -185,6 +186,9 @@ func newOpenAIClient(provider, apiKey, baseURL, model string, headers map[string
 		}
 	}
 
+	if provider == "trustedrouter" {
+		opts = append(opts, openaioption.WithHeader("X-Title", "Sympozium"))
+	}
 	for k, v := range headers {
 		opts = append(opts, openaioption.WithHeader(k, v))
 	}

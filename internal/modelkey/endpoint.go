@@ -31,15 +31,16 @@ import (
 // wellKnownOrigins are the public API origins a provider's key may be sent to
 // without an explicit pin.
 var wellKnownOrigins = map[string]string{
-	"anthropic":  "https://api.anthropic.com",
-	"openai":     "https://api.openai.com",
-	"groq":       "https://api.groq.com",
-	"mistral":    "https://api.mistral.ai",
-	"deepseek":   "https://api.deepseek.com",
-	"openrouter": "https://openrouter.ai",
-	"google":     "https://generativelanguage.googleapis.com",
-	"gemini":     "https://generativelanguage.googleapis.com",
-	"xai":        "https://api.x.ai",
+	"anthropic":     "https://api.anthropic.com",
+	"openai":        "https://api.openai.com",
+	"groq":          "https://api.groq.com",
+	"mistral":       "https://api.mistral.ai",
+	"deepseek":      "https://api.deepseek.com",
+	"openrouter":    "https://openrouter.ai",
+	"trustedrouter": "https://api.trustedrouter.com",
+	"google":        "https://generativelanguage.googleapis.com",
+	"gemini":        "https://generativelanguage.googleapis.com",
+	"xai":           "https://api.x.ai",
 }
 
 // CanonicalProvider is the provider name as the agent-runner reads it:
@@ -61,7 +62,7 @@ func RunnerDefaultOrigin(provider string) string {
 	switch CanonicalProvider(provider) {
 	case "anthropic":
 		return wellKnownOrigins["anthropic"]
-	case "xai", "groq", "mistral", "deepseek", "openrouter", "google", "gemini":
+	case "xai", "groq", "mistral", "deepseek", "openrouter", "trustedrouter", "google", "gemini":
 		// The runner's hosted defaults (cmd/agent-runner hostedDefaultBaseURLs).
 		return wellKnownOrigins[CanonicalProvider(provider)]
 	case "ollama":
@@ -189,13 +190,14 @@ func decideRunEndpoint(ctx context.Context, c client.Reader, agent *api.Agent, p
 // keyProviders names the provider a Secret's credential key is for, when a
 // provider-agnostic grant leaves it to the Secret.
 var keyProviders = map[string]string{
-	"ANTHROPIC_API_KEY":  "anthropic",
-	"OPENAI_API_KEY":     "openai",
-	"GROQ_API_KEY":       "groq",
-	"MISTRAL_API_KEY":    "mistral",
-	"DEEPSEEK_API_KEY":   "deepseek",
-	"OPENROUTER_API_KEY": "openrouter",
-	"GOOGLE_API_KEY":     "google",
+	"ANTHROPIC_API_KEY":     "anthropic",
+	"OPENAI_API_KEY":        "openai",
+	"GROQ_API_KEY":          "groq",
+	"MISTRAL_API_KEY":       "mistral",
+	"DEEPSEEK_API_KEY":      "deepseek",
+	"OPENROUTER_API_KEY":    "openrouter",
+	"TRUSTEDROUTER_API_KEY": "trustedrouter",
+	"GOOGLE_API_KEY":        "google",
 }
 
 // grantedProvider is the provider the Agent grants the Secret for: the

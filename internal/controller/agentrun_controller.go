@@ -135,6 +135,7 @@ var allowedAuthSecretKeys = []string{
 	"GROQ_API_KEY",
 	"DEEPSEEK_API_KEY",
 	"OPENROUTER_API_KEY",
+	"TRUSTEDROUTER_API_KEY",
 	"XAI_API_KEY",
 	"API_KEY",
 	// The console stores keys for providers without a dedicated name here
