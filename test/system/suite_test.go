@@ -6,9 +6,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -27,6 +31,7 @@ import (
 	"github.com/sympozium-ai/sympozium/internal/apiserver"
 	"github.com/sympozium-ai/sympozium/internal/controller"
 	"github.com/sympozium-ai/sympozium/internal/harnessgateway"
+	"github.com/sympozium-ai/sympozium/internal/modelgateway"
 	"github.com/sympozium-ai/sympozium/internal/orchestrator"
 )
 
@@ -144,6 +149,24 @@ func TestMain(m *testing.M) {
 		Log:    log,
 	}).SetupWithManager(mgr))
 
+	must((&controller.ModelConnectionReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    scheme,
+		Log:       log,
+		NewHTTPClient: func(endpoint string, _ bool, timeout time.Duration) (*http.Client, error) {
+			u, err := url.Parse(endpoint)
+			if err != nil {
+				return modelgateway.ClientForEndpoint(endpoint, false, timeout)
+			}
+			origin := strings.ToLower(u.Scheme + "://" + u.Host)
+			testPrivateOriginsMu.RLock()
+			allowed := testPrivateOrigins[origin]
+			testPrivateOriginsMu.RUnlock()
+			return modelgateway.ClientForEndpoint(endpoint, allowed, timeout)
+		},
+	}).SetupWithManager(mgr))
+
 	// Start the manager in the background.
 	go func() {
 		if err := mgr.Start(ctx); err != nil {
@@ -185,6 +208,24 @@ func TestMain(m *testing.M) {
 	cancel()
 	_ = testEnv.Stop()
 	os.Exit(code)
+}
+
+var (
+	testPrivateOriginsMu sync.RWMutex
+	testPrivateOrigins   = map[string]bool{}
+)
+
+func allowTestModelConnectionOrigin(t *testing.T, origin string) {
+	t.Helper()
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(origin), "/"))
+	testPrivateOriginsMu.Lock()
+	testPrivateOrigins[key] = true
+	testPrivateOriginsMu.Unlock()
+	t.Cleanup(func() {
+		testPrivateOriginsMu.Lock()
+		delete(testPrivateOrigins, key)
+		testPrivateOriginsMu.Unlock()
+	})
 }
 
 func must(err error) {

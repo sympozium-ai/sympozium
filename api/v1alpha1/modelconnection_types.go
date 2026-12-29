@@ -13,13 +13,57 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// Condition types reported on ModelConnection.Status.Conditions.
+const (
+	// ModelConnectionReadyCondition reports whether the connection's spec,
+	// credential reference (when set), endpoint reachability, and model
+	// compatibility checks succeeded.
+	ModelConnectionReadyCondition = "Ready"
+
+	// ModelConnectionReachableCondition reports whether the provider endpoint
+	// answered the controller's probe request.
+	ModelConnectionReachableCondition = "Reachable"
+
+	// ModelConnectionCompatibleCondition reports whether the endpoint spoke the
+	// configured protocol's models API and advertised the configured models.
+	ModelConnectionCompatibleCondition = "Compatible"
+)
+
 // ModelConnection describes a model route, not a grant to execute it.
 // The independent host policy must admit the same endpoint and credential profile.
 // +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Provider",type=string,JSONPath=`.spec.provider`
+// +kubebuilder:printcolumn:name="Protocol",type=string,JSONPath=`.spec.protocol`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type ModelConnection struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
-	Spec              ModelConnectionSpec `json:"spec"`
+	Spec              ModelConnectionSpec   `json:"spec"`
+	Status            ModelConnectionStatus `json:"status,omitempty"`
+}
+
+// ModelConnectionStatus is the observed validation state of a ModelConnection.
+type ModelConnectionStatus struct {
+	// ObservedGeneration is the most recent metadata.generation reconciled.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions represent the latest reachability, compatibility, and overall
+	// readiness observations for this connection.
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// DiscoveredModels lists model identifiers advertised by the endpoint
+	// during the last successful models probe, capped at 128 sorted entries.
+	// +optional
+	DiscoveredModels []string `json:"discoveredModels,omitempty"`
+
+	// LastCheckedTime records when the controller last completed a check.
+	// +optional
+	LastCheckedTime *metav1.Time `json:"lastCheckedTime,omitempty"`
 }
 
 type ModelConnectionSpec struct {

@@ -288,6 +288,28 @@ func TestPreDeleteHookRBAC_NarrowsDeploymentScaleToReleaseNamespace(t *testing.T
 	}
 }
 
+// TestRBAC_ManagerHasModelConnectionStatusAccess ensures the controller's
+// manager ClusterRole can update ModelConnection status conditions.
+func TestRBAC_ManagerHasModelConnectionStatusAccess(t *testing.T) {
+	data, err := os.ReadFile("../../charts/sympozium/templates/rbac.yaml")
+	if err != nil {
+		t.Fatalf("read rbac.yaml: %v", err)
+	}
+	found := false
+	for _, doc := range strings.Split(string(data), "---") {
+		if strings.Contains(doc, "kind: ClusterRole") &&
+			strings.Contains(doc, "-manager") &&
+			!strings.Contains(doc, "ClusterRoleBinding") {
+			if strings.Contains(doc, "modelconnections/status") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Error("manager ClusterRole must include 'modelconnections/status' for ModelConnectionReconciler")
+	}
+}
+
 // evaluateNamespacedRoleRequest mirrors Kubernetes RequestInfo + RBAC Role
 // evaluation for namespaced requests: for list/watch without a path resource
 // name, the API server populates requestInfo.Name only when fieldSelector
