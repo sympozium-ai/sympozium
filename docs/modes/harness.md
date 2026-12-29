@@ -466,11 +466,32 @@ Agent; Ensemble reconciliation preserves that administrator-owned field.
 | `backend: celln` | **Denied at admission**: celln never builds the container harness mode replaces. |
 | Lifecycle RBAC or a host-access/privileged SkillPack | **Denied at admission and by the controller**; these surfaces are not isolated from an external primary container. |
 | Image declares a capability it does not honour | Admitted and run. The field is silently dropped — this is the one failure the descriptor cannot catch, and why a claim is a promise. |
-| Image ignores the result contract | Run fails with no result rather than hanging: no marker, no `/ipc/output/result.json`, and the container exit drives the phase. |
+| Image ignores the result contract | When adapter logs are readable and omit or corrupt the `__SYMPOZIUM_RESULT__` JSON marker, the run transitions to `Failed` (rather than `Succeeded` with an empty answer) with `HarnessFailure` reason `InvalidResult`. |
+| Adapter exits `0` with `status: "error"` | When adapter logs are readable and the `__SYMPOZIUM_RESULT__` payload reports `"status": "error"`, the run transitions to `Failed` (rather than `Succeeded`) with `status.error` set to the payload's error text and `HarnessFailure` reason `AdapterError`. |
 | Harness writes to `/ipc/spawn`, `/ipc/tools`, … | Not possible: those paths are not in its mount namespace. A write fails with "no such file or directory". |
 | SkillPack attached, no tools declared | No `skill-tools` container. Nothing to serve. |
 | `tools/call` for a tool the policy denies | Refused by the skill tool server, and **no exec request is written** — the sidecar never sees it. |
-| Image not pullable | Ordinary Kubernetes `ImagePullBackOff` on the agent container; the run times out per `spec.timeout`. |
+| Image not pullable | Kubernetes `ImagePullBackOff` / `ErrImagePull` on the agent container surfaces immediately on `status.conditions` (`HarnessFailure` / `ImagePullFailed`) while the run is `Running` and is preserved if the run times out. |
+
+### Failure categories and recovery guidance
+
+One-shot harness runs expose stable lifecycle diagnostic conditions on `AgentRun.status.conditions`
+(alongside `status.error`), mirroring the actionable `Ready` condition reasons on persistent
+`HarnessSession`s:
+
+| Condition | Status | Reason | Meaning and recovery focus |
+|---|---|---|---|
+| `HarnessFailure` | `True` | `PolicyDenied` | Policy, model credential allowlist, isolation boundary, or remote MCP restriction denied the run before pod creation. Check `SympoziumPolicy.spec.harnessPolicy`, `imagePolicy.allowedRegistries`, `Agent.spec.authRefs`, and incompatible host/RBAC/MCP settings. |
+| `HarnessFailure` | `True` | `ImagePullFailed` | Adapter (or init) container image cannot be pulled (`ImagePullBackOff`, `ErrImagePull`, `InvalidImageName`). Verify the digest-pinned image reference, node architecture match, and `spec.imagePullSecrets`. |
+| `HarnessFailure` | `True` | `PreflightFailed` | Runtime resolution (`AgentRuntime` missing/not `Ready`), contract version, capability claim, unsupported runner-only fields, digest change between attempts, or preRun init failure. Fix the `AgentRuntime` or `AgentRun` spec and recreate the run. |
+| `HarnessFailure` | `True` | `AdapterStartupFailed` | Adapter container failed to start (`CreateContainerConfigError`, `CrashLoopBackOff`, `StartError`, `OOMKilled`, or non-OOM exit code `137`) or exited non-zero without a structured result. Inspect `agent` container logs/events, UID 1000 / `readOnlyRootFilesystem` compatibility, and `AgentRuntime.spec.resources`. |
+| `HarnessFailure` | `True` | `AdapterError` | Adapter ran and reported an error through the result contract (`status: "error"`, including when it exits `0`, which transitions the run to `Failed`) or container logs. Inspect `status.error` and the `agent` container logs to diagnose the adapter or model error. |
+| `HarnessFailure` | `True` | `MCPInitializationFailed` | Native `skill-tools` sidecar, `mcp-bridge`, MCP ConfigMap creation, or a reserved `sympozium*` MCP server name failed. Inspect `skill-tools` init container logs and `/config/mcp/mcp-servers.json`. |
+| `HarnessFailure` | `True` | `InvalidResult` | Adapter finished without a valid `__SYMPOZIUM_RESULT__…__SYMPOZIUM_END__` JSON payload (missing marker, unclosed marker, malformed JSON, or unrecognized `status`), transitioning even exit-`0` runs to `Failed`. Pod-level faults are checked first so crashes such as `OOMKilled` are not masked as invalid output. Emit valid JSON using an encoder such as `jq --arg` and write `$SYMPOZIUM_RESULT_PATH`. |
+| `HarnessFailure` | `True` | `Timeout` | Run exceeded `spec.timeout` or the Job's active deadline. Inspect adapter logs for stalled model/tool calls or raise `spec.timeout`. |
+| `HarnessFailure` | `False` | `Recovered` | A previously observed startup stall (for example a transient image pull failure) cleared and the adapter container is running or completed. |
+| `HarnessMetrics` | `False` | `MetricsUnavailable` | Adapter succeeded without reporting token usage metrics; `status.tokenUsage` and `status.costEstimate` remain absent until the adapter emits real usage counts. |
+| `HarnessMetrics` | `True` | `MetricsReported` | Adapter succeeded and reported token usage metrics. |
 
 ## Operating notes
 
@@ -478,8 +499,9 @@ Agent; Ensemble reconciliation preserves that administrator-owned field.
 
 External harnesses report token usage differently or not at all. Adapters omit `metrics` from
 the result payload rather than reporting zeros, so `status.tokenUsage` stays **absent** —
-matching the existing `costEstimate` convention of absent-not-zero. A run through a harness
-will not show a token count until its adapter can source a real one.
+matching the existing `costEstimate` convention of absent-not-zero — and `status.conditions`
+records `HarnessMetrics=False` (`MetricsUnavailable`). A run through a harness will not show
+a token count until its adapter can source a real one.
 
 ### Resources
 
