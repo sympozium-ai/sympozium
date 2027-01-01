@@ -40,6 +40,7 @@ var wellKnownOrigins = map[string]string{
 	"google":     "https://generativelanguage.googleapis.com",
 	"gemini":     "https://generativelanguage.googleapis.com",
 	"xai":        "https://api.x.ai",
+	"atlascloud": "https://api.atlascloud.ai",
 }
 
 // CanonicalProvider is the provider name as the agent-runner reads it:
@@ -61,7 +62,7 @@ func RunnerDefaultOrigin(provider string) string {
 	switch CanonicalProvider(provider) {
 	case "anthropic":
 		return wellKnownOrigins["anthropic"]
-	case "xai", "groq", "mistral", "deepseek", "openrouter", "google", "gemini":
+	case "xai", "groq", "mistral", "deepseek", "openrouter", "atlascloud", "google", "gemini":
 		// The runner's hosted defaults (cmd/agent-runner hostedDefaultBaseURLs).
 		return wellKnownOrigins[CanonicalProvider(provider)]
 	case "ollama":
@@ -196,6 +197,7 @@ var keyProviders = map[string]string{
 	"DEEPSEEK_API_KEY":   "deepseek",
 	"OPENROUTER_API_KEY": "openrouter",
 	"GOOGLE_API_KEY":     "google",
+	"ATLASCLOUD_API_KEY": "atlascloud",
 }
 
 // grantedProvider is the provider the Agent grants the Secret for: the

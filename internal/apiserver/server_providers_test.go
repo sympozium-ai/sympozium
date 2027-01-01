@@ -247,6 +247,15 @@ func TestParseProviderModels_InvalidJSON(t *testing.T) {
 	}
 }
 
+// TestProviderEnvKey_AtlasCloud pins the Secret key the console writes for an
+// Atlas Cloud key: it goes through the runner's OpenAI-compatible client, so it
+// shares OPENAI_API_KEY like the other hosted gateways.
+func TestProviderEnvKey_AtlasCloud(t *testing.T) {
+	if got := providerEnvKey("atlascloud"); got != "OPENAI_API_KEY" {
+		t.Fatalf("providerEnvKey(atlascloud) = %q, want OPENAI_API_KEY", got)
+	}
+}
+
 // TestProviderEnvKey_XAI pins the Secret key the console writes for an xAI
 // (Grok) key: OPENAI_API_KEY is the one name both the agent-runner and the
 // Hermes adapter read, so the key works on every runtime.

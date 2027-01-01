@@ -40,6 +40,7 @@ export const CELLN_PROVIDERS: CellnProviderPreset[] = [
   { value: "groq", label: "Groq", kind: "hosted", protocol: "openai-chat", origin: "https://api.groq.com", path: "/openai/v1/chat/completions", icon: Zap },
   { value: "google", label: "Google", kind: "hosted", protocol: "openai-chat", origin: "https://generativelanguage.googleapis.com", path: "/v1beta/openai/chat/completions", suggestedModel: "gemini-2.5-flash", icon: Sparkles },
   { value: "xai", label: "xAI", kind: "hosted", protocol: "openai-chat", origin: "https://api.x.ai", path: CHAT, suggestedModel: "grok-4", icon: Bot },
+  { value: "atlascloud", label: "Atlas Cloud", kind: "hosted", protocol: "openai-chat", origin: "https://api.atlascloud.ai", path: CHAT, suggestedModel: "deepseek-ai/deepseek-v4.1-flash", icon: Bot },
   { value: "ollama", label: "Ollama", kind: "local", protocol: "openai-chat", path: CHAT, placeholder: "http://ollama.default.svc:11434", icon: Cpu },
   { value: "llama-server", label: "llama-server", kind: "local", protocol: "openai-chat", path: CHAT, placeholder: "http://llama-server.default.svc:8080", icon: Cpu },
   { value: "lm-studio", label: "LM Studio", kind: "local", protocol: "openai-chat", path: CHAT, placeholder: "http://192.168.1.20:1234", icon: Cpu },

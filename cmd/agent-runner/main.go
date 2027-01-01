@@ -950,6 +950,7 @@ var providerKeyEnv = map[string]string{
 	"groq":         "GROQ_API_KEY",
 	"mistral":      "MISTRAL_API_KEY",
 	"openrouter":   "OPENROUTER_API_KEY",
+	"atlascloud":   "ATLASCLOUD_API_KEY",
 	"google":       "GOOGLE_API_KEY",
 	"gemini":       "GOOGLE_API_KEY",
 }
@@ -969,6 +970,7 @@ var fallbackKeyEnvs = []string{
 	"GROQ_API_KEY",
 	"MISTRAL_API_KEY",
 	"OPENROUTER_API_KEY",
+	"ATLASCLOUD_API_KEY",
 	"GOOGLE_API_KEY",
 }
 

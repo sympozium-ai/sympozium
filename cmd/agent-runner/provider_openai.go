@@ -120,6 +120,7 @@ var hostedDefaultBaseURLs = map[string]string{
 	"mistral":    "https://api.mistral.ai/v1",
 	"deepseek":   "https://api.deepseek.com/v1",
 	"openrouter": "https://openrouter.ai/api/v1",
+	"atlascloud": "https://api.atlascloud.ai/v1",
 	"google":     "https://generativelanguage.googleapis.com/v1beta/openai",
 	"gemini":     "https://generativelanguage.googleapis.com/v1beta/openai",
 }
