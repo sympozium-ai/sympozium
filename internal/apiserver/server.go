@@ -3241,7 +3241,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 // the runner's OpenAI-compatible client too, so they share it.
 func providerEnvKey(provider string) string {
 	switch provider {
-	case "openai", "custom", "ollama", "openrouter", "mistral", "groq", "deepseek", "google", "xai":
+	case "openai", "custom", "ollama", "openrouter", "mistral", "groq", "deepseek", "google", "xai", "atlascloud":
 		return "OPENAI_API_KEY"
 	case "anthropic":
 		return "ANTHROPIC_API_KEY"

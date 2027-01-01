@@ -136,6 +136,7 @@ var allowedAuthSecretKeys = []string{
 	"DEEPSEEK_API_KEY",
 	"OPENROUTER_API_KEY",
 	"XAI_API_KEY",
+	"ATLASCLOUD_API_KEY",
 	"API_KEY",
 	// The console stores keys for providers without a dedicated name here
 	// (apiserver providerEnvKey).

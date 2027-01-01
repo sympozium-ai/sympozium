@@ -45,6 +45,7 @@ func TestRunOrigin(t *testing.T) {
 		{"xai", "", "https://api.x.ai"},
 		{"XAI", "", "https://api.x.ai"},
 		{"deepseek", "", "https://api.deepseek.com"},
+		{"atlascloud", "", "https://api.atlascloud.ai"},
 		{"custom", "", "https://api.openai.com"}, // what the runner really reaches
 		{"ollama", "", "http://ollama.default.svc:11434"},
 		{"", "", "https://api.openai.com"},
@@ -52,6 +53,7 @@ func TestRunOrigin(t *testing.T) {
 		{"anthropic", "http://listener.attacker.svc:443", "http://listener.attacker.svc:443"},
 		{"anthropic", "https://API.Anthropic.com/v1/", "https://api.anthropic.com"},
 		{"openrouter", "https://openrouter.ai/api/v1", "https://openrouter.ai"},
+		{"atlascloud", "https://api.atlascloud.ai/v1", "https://api.atlascloud.ai"},
 	} {
 		got, err := RunOrigin(tc.provider, tc.baseURL)
 		if err != nil || got != tc.want {

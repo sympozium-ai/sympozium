@@ -1432,6 +1432,7 @@ func TestResolveProviderAPIKey(t *testing.T) {
 	}{
 		{"xai own key", "xai", map[string]string{"XAI_API_KEY": "x"}, "x"},
 		{"own key beats generic", "xai", map[string]string{"API_KEY": "g", "XAI_API_KEY": "x"}, "x"},
+		{"atlascloud own key", "atlascloud", map[string]string{"OPENAI_API_KEY": "o", "ATLASCLOUD_API_KEY": "a"}, "a"},
 		{"deepseek key no longer dropped", "openai", map[string]string{"DEEPSEEK_API_KEY": "d"}, "d"},
 		{"groq via openai-compatible", "groq", map[string]string{"GROQ_API_KEY": "q"}, "q"},
 		{"console PROVIDER_API_KEY", "custom", map[string]string{"PROVIDER_API_KEY": "p"}, "p"},
